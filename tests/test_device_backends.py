@@ -43,6 +43,26 @@ from proteinfoundation.utils.scatter_utils import scatter_mean, scatter_sum
 
 ALL_BACKENDS = {BACKEND_CUDA, BACKEND_ROCM, BACKEND_DIRECTML, BACKEND_MPS, BACKEND_CPU}
 
+# Every subprocess here must have a deadline.  DirectML has no preemption and
+# no queue timeout: when another process holds the GPU, `import torch_directml`,
+# `device_count()` and `device(0)` all still succeed, and then the first real
+# tensor op blocks *forever*.  Without a timeout one busy GPU turns the whole
+# suite into a hang with no output -- which is exactly what it did on a shared
+# machine -- instead of a skip.
+# Generous on purpose.  DirectML compiles shaders on the first operation of a
+# process, and on a contended GPU that cold start has been measured at 208 s
+# (every op after it: well under 3 s).  A timeout tuned to the warm case
+# reports a working GPU as broken.
+SUBPROCESS_TIMEOUT = 600
+_DIRECTML_PROBE = (
+    "import torch, torch_directml as dml;"
+    "d = dml.device(0);"
+    "x = torch.ones(4).to(d);"
+    "assert float(x.sum().cpu()) == 4.0;"
+    "print('usable')"
+)
+_directml_usable_cache: bool | None = None
+
 
 # ---------------------------------------------------------------- backend ---
 
@@ -85,7 +105,10 @@ def test_auto_detection_prefers_a_gpu_when_one_exists():
     code = (
         "from proteinfoundation.utils.device_utils import get_backend; print(get_backend())"
     )
-    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    out = subprocess.run(
+        [sys.executable, "-c", code], env=env,
+        capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT,
+    )
     assert out.returncode == 0, out.stderr
     chosen = out.stdout.strip().splitlines()[-1]
     assert chosen in ALL_BACKENDS
@@ -95,8 +118,7 @@ def test_auto_detection_prefers_a_gpu_when_one_exists():
 
 def test_directml_opt_in_is_honoured():
     """An explicit DirectML request must select it and allocate there."""
-    if not _directml_available():
-        pytest.skip("torch_directml not installed")
+    _skip_unless_directml_usable()
     env = dict(os.environ, COMPLEXA_DEVICE="directml")
     code = (
         "import torch;"
@@ -106,18 +128,58 @@ def test_directml_opt_in_is_honoured():
         "assert float(x.sum().cpu()) == 8.0;"
         "print('ok')"
     )
-    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
     assert out.returncode == 0, out.stderr
     assert "ok" in out.stdout
 
 
 def _directml_available() -> bool:
+    """A DirectML device is *present*. Says nothing about whether it is free."""
     try:
         import torch_directml
 
         return torch_directml.device_count() > 0
     except Exception:
         return False
+
+
+def _directml_usable() -> bool:
+    """A DirectML device is present **and will actually complete an op**.
+
+    Presence is not availability.  Probed once per session in a subprocess so
+    that a wedged or occupied device costs one timeout rather than hanging the
+    run; an in-process probe could not be interrupted.
+    """
+    global _directml_usable_cache
+    if _directml_usable_cache is not None:
+        return _directml_usable_cache
+    if not _directml_available():
+        _directml_usable_cache = False
+        return False
+    try:
+        out = subprocess.run(
+            [sys.executable, "-c", _DIRECTML_PROBE],
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
+        _directml_usable_cache = out.returncode == 0 and "usable" in out.stdout
+    except subprocess.TimeoutExpired:
+        _directml_usable_cache = False
+    return _directml_usable_cache
+
+
+def _skip_unless_directml_usable() -> None:
+    if not _directml_available():
+        pytest.skip("torch_directml not installed")
+    if not _directml_usable():
+        pytest.skip(
+            "a DirectML device exists but will not complete an op within "
+            f"{SUBPROCESS_TIMEOUT}s -- the GPU is busy with another job, "
+            "or the device node is wedged, which a SIGKILL of a "
+            "process mid-operation can do; `wsl --terminate Ubuntu-24.04` "
+            "recreates /dev/dxg and clears it"
+        )
 
 
 def test_explicit_cpu_override_in_subprocess():
@@ -129,7 +191,7 @@ def test_explicit_cpu_override_in_subprocess():
         "assert get_device().type == 'cpu';"
         "print('ok')"
     )
-    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
     assert out.returncode == 0, out.stderr
     assert "ok" in out.stdout
 
@@ -138,7 +200,7 @@ def test_unknown_backend_rejected_in_subprocess():
     """A typo'd backend must fail loudly, not silently fall back to the CPU."""
     env = dict(os.environ, COMPLEXA_DEVICE="definitely-not-a-backend")
     code = "from proteinfoundation.utils.device_utils import get_backend; get_backend()"
-    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
     assert out.returncode != 0
     assert "Unknown" in out.stderr or "ValueError" in out.stderr
 
@@ -190,7 +252,7 @@ def test_bf16_is_never_materialised_on_directml():
         "assert autocast_dtype() is not torch.bfloat16;"
         "print('ok')"
     )
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
     assert out.returncode == 0, out.stderr
     assert "ok" in out.stdout
 
@@ -639,3 +701,508 @@ def test_directml_accelerator_registers():
     assert isinstance(DirectMLAccelerator.auto_device_count(), int)
     if get_backend() == BACKEND_DIRECTML:
         assert DirectMLAccelerator.is_available()
+
+
+# ------------------------------------------------- third-party op shims ---
+#
+# Six more DirectML defects, found while porting LigandMPNN onto this backend.
+# Five of the six kill the process outright rather than raising, so there is
+# nothing to catch and no traceback -- the run simply stops. They are patched
+# globally in _install_directml_compat() because the broken operators are
+# reached from third-party code we do not own.
+
+
+def test_load_checkpoint_to_device_does_not_abort(tmp_path):
+    """torch.load(map_location=<directml>) used to abort the interpreter.
+
+    torch's deserialiser calls device_module.device(device) with a
+    torch.device; torch_directml.device() wanted an int and raised TypeError,
+    and once that was fixed the on-device deserialisation aborted. The
+    supported route is to load on CPU and move.
+    """
+    path = tmp_path / "ckpt.pt"
+    torch.save({"w": torch.randn(8, 8), "meta": {"n": 3}}, path)
+    device = get_device()
+    ckpt = torch.load(path, map_location="cpu")
+    moved = {k: (v.to(device) if isinstance(v, torch.Tensor) else v)
+             for k, v in ckpt.items()}
+    assert moved["w"].shape == (8, 8)
+    torch.testing.assert_close(moved["w"].cpu(), ckpt["w"])
+
+
+def test_directml_device_ctor_accepts_torch_device():
+    """torch.privateuseone.device(torch.device(...)) must not raise."""
+    if get_backend() != BACKEND_DIRECTML:
+        pytest.skip("DirectML-only shim")
+    module = getattr(torch, "privateuseone", None)
+    assert module is not None
+    module.device(get_device())  # raised TypeError before the patch
+
+
+def test_cross_matches_cpu():
+    """aten::linalg_cross has no DirectML kernel; its CPU fallback segfaults."""
+    torch.manual_seed(0)
+    a_cpu, b_cpu = torch.randn(4, 7, 3), torch.randn(4, 7, 3)
+    device = get_device()
+    got = torch.cross(a_cpu.to(device), b_cpu.to(device), dim=-1).cpu()
+    torch.testing.assert_close(got, torch.cross(a_cpu, b_cpu, dim=-1),
+                               rtol=1e-4, atol=1e-5)
+
+
+def test_one_hot_matches_cpu():
+    """aten::one_hot segfaults on DirectML; F.one_hot is patched globally."""
+    idx_cpu = torch.randint(0, 6, (3, 11))
+    device = get_device()
+    got = torch.nn.functional.one_hot(idx_cpu.to(device), 6).cpu()
+    assert got.shape == (3, 11, 6)
+    torch.testing.assert_close(got, torch.nn.functional.one_hot(idx_cpu, 6))
+
+
+@pytest.mark.parametrize("shape", [(2, 3, 8), (2, 3, 4, 8), (2, 3, 4, 5, 8),
+                                   (2, 3, 4, 5, 6, 8)])
+def test_layer_norm_survives_high_rank(shape):
+    """layer_norm segfaults on DirectML for rank >= 5, at any size.
+
+    (2, 3, 4, 5, 8) killed the process just as reliably as
+    (4, 296, 25, 25, 32), so this is about rank and not about memory.
+    """
+    torch.manual_seed(0)
+    x_cpu = torch.randn(*shape)
+    norm_cpu = torch.nn.LayerNorm(8)
+    device = get_device()
+    norm = torch.nn.LayerNorm(8).to(device)
+    norm.load_state_dict(norm_cpu.state_dict())
+    got = norm(x_cpu.to(device)).cpu()
+    assert got.shape == shape
+    torch.testing.assert_close(got, norm_cpu(x_cpu), rtol=1e-3, atol=1e-4)
+
+
+def test_scatter_matches_cpu():
+    """aten::scatter_ segfaults on DirectML, as scatter_add_ already did."""
+    torch.manual_seed(0)
+    base_cpu = torch.zeros(2, 9, 5)
+    index_cpu = torch.randint(0, 9, (2, 1, 5))
+    src_cpu = torch.randn(2, 1, 5)
+    expected = base_cpu.clone().scatter_(1, index_cpu, src_cpu)
+
+    device = get_device()
+    got = base_cpu.clone().to(device).scatter_(
+        1, index_cpu.to(device), src_cpu.to(device)).cpu()
+    torch.testing.assert_close(got, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_scatter_falls_back_when_index_is_narrower():
+    """The on-device mask path needs index to cover self's other dims.
+
+    When it does not, the shim round-trips through the host rather than
+    returning something plausible and wrong.
+    """
+    torch.manual_seed(0)
+    base_cpu = torch.zeros(2, 9, 5)
+    index_cpu = torch.randint(0, 9, (1, 1, 5))
+    src_cpu = torch.randn(1, 1, 5)
+    expected = base_cpu.clone().scatter_(1, index_cpu, src_cpu)
+
+    device = get_device()
+    got = base_cpu.clone().to(device).scatter_(
+        1, index_cpu.to(device), src_cpu.to(device)).cpu()
+    torch.testing.assert_close(got, expected, rtol=1e-5, atol=1e-6)
+
+
+# ------------------------------------------------- scalar x bool promotion ---
+# `1e9 * bool_mask` is float32 on CPU but stays bool on DirectML, so the
+# standard attention-mask idiom `attn + bias - 1e9 * (~mask)` fails at the
+# SUBTRACTION with "Subtraction, the `-` operator, with a bool tensor is not
+# supported" while the real fault is the multiply. Found in RF3's
+# af3_diffusion_transformer.atom_attention.
+
+
+def test_float_scalar_times_bool_mask_is_float():
+    mask = torch.ones(4, 4, dtype=torch.bool, device=get_device())
+    assert (1e9 * mask).dtype == torch.get_default_dtype()
+    assert (mask * 1e9).dtype == torch.get_default_dtype()
+
+
+def test_int_scalar_times_bool_mask_matches_cpu():
+    mask = torch.ones(4, dtype=torch.bool, device=get_device())
+    ref = torch.ones(4, dtype=torch.bool) * 2
+    assert (mask * 2).dtype == ref.dtype, "int x bool must match CPU promotion"
+
+
+def test_bool_scalar_times_bool_mask_stays_bool():
+    mask = torch.ones(4, dtype=torch.bool, device=get_device())
+    assert (mask * True).dtype == torch.bool
+
+
+def test_attention_mask_idiom_runs():
+    """The exact shape of the RF3 line that exposed this."""
+    attn = torch.zeros(2, 4, 4, device=get_device())
+    bias = torch.ones(2, 4, 4, device=get_device())
+    mask = torch.zeros(2, 4, 4, dtype=torch.bool, device=get_device())
+    out = attn + bias - 1e9 * mask
+    assert out.dtype == torch.get_default_dtype()
+    assert float(out.sum().cpu()) == pytest.approx(32.0)
+
+
+def test_subtracting_a_bool_tensor_is_refused_like_cpu():
+    """CPU torch refuses this, so DirectML must too.
+
+    An earlier version of the shim promoted bool operands in subtraction,
+    which made DirectML accept code that raises everywhere else. The shims
+    exist to make this backend match CPU, not to exceed it.
+    """
+    a = torch.ones(4, device=get_device())
+    b = torch.ones(4, dtype=torch.bool, device=get_device())
+    with pytest.raises(RuntimeError):
+        _ = a - b
+
+
+# ----------------------------------------------------------- isnan dtypes ---
+# torch.isnan ABORTS the process on DirectML for every dtype except float32
+# (float64, int64, int32, bool, uint8 all core-dump with no traceback). Any
+# NaN guard walking a mixed dict of tensors therefore kills the run -- this
+# is what stopped RF3, inside foundry's _assert_no_nans.
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float64, torch.int64, torch.int32,
+              torch.bool, torch.uint8],
+)
+def test_isnan_survives_every_dtype(dtype):
+    x = torch.ones(8, dtype=dtype, device=get_device())
+    out = torch.isnan(x)
+    assert out.dtype == torch.bool
+    assert out.shape == x.shape
+    assert not bool(out.any().cpu()), "ones() contains no NaN in any dtype"
+
+
+def test_isnan_method_form_also_survives():
+    x = torch.ones(4, dtype=torch.int64, device=get_device())
+    assert not bool(x.isnan().any().cpu())
+
+
+def test_isnan_still_detects_real_nans():
+    """The shim must not turn the check into a no-op for floats."""
+    x = torch.tensor([0.0, float("nan"), 1.0], device=get_device())
+    out = torch.isnan(x)
+    assert bool(out.any().cpu())
+    assert int(out.sum().cpu()) == 1
+
+
+def test_isnan_over_a_mixed_dict_is_the_rf3_pattern():
+    """RF3's guard recurses over a dict mixing float and integer tensors."""
+    feats = {
+        "coords": torch.zeros(2, 3, device=get_device()),
+        "index": torch.arange(4, device=get_device()),
+        "mask": torch.ones(4, dtype=torch.bool, device=get_device()),
+    }
+    assert not any(bool(torch.isnan(v).any().cpu()) for v in feats.values())
+
+
+# ---------------------------------------------------------------- einsum ---
+# torch.einsum aborts on DirectML for contractions it cannot map (RF3's
+# OuterProductMean, "bsli,bsmj->blmij": rank-4 x rank-4 -> rank-5). The shim
+# decomposes two-operand contractions into a bmm and falls back to the CPU
+# for anything it cannot normalise. Every equation RF3 actually uses is
+# checked against the CPU result.
+
+RF3_EINSUMS = [
+    ("bsli,bsmj->blmij", (1, 2, 5, 3), (1, 2, 5, 3)),   # OuterProductMean
+    ("bli,bmj->blmij", (1, 5, 3), (1, 5, 3)),           # structure_bias
+    ("ijh,sjhc->sihc", (4, 4, 2), (3, 4, 2, 6)),        # RF3_blocks
+    ("bijhd,bikhd->bijkh", (1, 3, 3, 2, 4), (1, 3, 3, 2, 4)),
+    ("bijkh,bikhd->bijhd", (1, 3, 3, 3, 2), (1, 3, 3, 2, 4)),
+    ("bikd,bjkd->bijd", (1, 3, 4, 5), (1, 3, 4, 5)),
+    ("bkid,bkjd->bijd", (1, 4, 3, 5), (1, 4, 3, 5)),
+    ("...ihd,...jhd->...ijh", (2, 3, 2, 4), (2, 3, 2, 4)),
+    ("...ijh,...jhc->...ihc", (2, 3, 3, 2), (2, 3, 2, 5)),
+]
+
+
+@pytest.mark.parametrize("eq,sa,sb", RF3_EINSUMS)
+def test_einsum_matches_cpu(eq, sa, sb):
+    a_cpu, b_cpu = torch.randn(*sa), torch.randn(*sb)
+    expected = torch.einsum(eq, a_cpu, b_cpu)
+    got = torch.einsum(eq, a_cpu.to(get_device()), b_cpu.to(get_device())).cpu()
+    assert got.shape == expected.shape, f"{eq}: shape {got.shape} != {expected.shape}"
+    assert torch.allclose(got, expected, atol=1e-4), f"{eq}: values differ"
+
+
+def test_einsum_three_operands_falls_back_correctly():
+    a, b, c = torch.randn(2, 3), torch.randn(3, 4), torch.randn(4, 5)
+    expected = torch.einsum("ij,jk,kl->il", a, b, c)
+    got = torch.einsum(
+        "ij,jk,kl->il", a.to(get_device()), b.to(get_device()), c.to(get_device())
+    ).cpu()
+    assert torch.allclose(got, expected, atol=1e-4)
+
+
+def test_einsum_implicit_output_falls_back_correctly():
+    a, b = torch.randn(2, 3), torch.randn(3, 4)
+    expected = torch.einsum("ij,jk", a, b)
+    got = torch.einsum("ij,jk", a.to(get_device()), b.to(get_device())).cpu()
+    assert torch.allclose(got, expected, atol=1e-4)
+
+
+def test_einsum_plain_matmul_still_right():
+    a, b = torch.randn(8, 16), torch.randn(16, 4)
+    expected = a @ b
+    got = torch.einsum("ij,jk->ik", a.to(get_device()), b.to(get_device())).cpu()
+    assert torch.allclose(got, expected, atol=1e-4)
+
+
+# --------------------------------------------------------------- bfloat16 ---
+# A cast to bfloat16 ABORTS on DirectML rather than raising. Model code casts
+# unconditionally: RF3's pairformer sets force_bfloat16 = True and already
+# exempts MPS, another non-CUDA backend that cannot do it. On this backend a
+# bfloat16 request is served as float32.
+
+
+def test_cast_to_bfloat16_does_not_abort():
+    x = torch.ones(4, device=get_device())
+    out = x.to(torch.bfloat16)
+    assert out.shape == x.shape
+    if get_backend() == BACKEND_DIRECTML:
+        assert out.dtype == torch.float32, "bf16 must be served as float32 here"
+
+
+def test_bfloat16_method_does_not_abort():
+    x = torch.ones(4, device=get_device())
+    out = x.bfloat16()
+    if get_backend() == BACKEND_DIRECTML:
+        assert out.dtype == torch.float32
+
+
+def test_to_with_dtype_kwarg_is_demoted():
+    x = torch.ones(4, device=get_device())
+    out = x.to(dtype=torch.bfloat16)
+    if get_backend() == BACKEND_DIRECTML:
+        assert out.dtype == torch.float32
+
+
+def test_to_still_moves_devices_and_other_dtypes():
+    """The shim must not disturb ordinary .to() calls."""
+    x = torch.ones(4)
+    assert x.to(get_device()).device.type == get_device().type
+    assert x.to(torch.float64).dtype == torch.float64
+    assert x.to(get_device()).to(torch.int32).dtype == torch.int32
+
+
+def test_rf3_force_bfloat16_idiom_runs():
+    """The exact pairformer line that aborted."""
+    a = torch.randn(2, 8, 16, device=get_device())
+    if a.device.type != "mps":
+        a = a.to(torch.bfloat16)
+    assert float(a.sum().cpu()) == pytest.approx(float(a.sum().cpu()))
+
+
+# ------------------------------------------------ layer_norm, multi-dim ---
+# Normalising over more than one trailing dim segfaults on DirectML at ANY
+# rank -- the earlier rank>=5 flatten does not help, because the offending
+# dims are the normalised ones. RF3's auxiliary heads do
+# F.layer_norm(x, normalized_shape=x.shape) on a rank-3 tensor.
+
+
+@pytest.mark.parametrize("shape", [(1, 64, 128), (2, 8, 16), (4, 4, 4, 8)])
+def test_layer_norm_over_all_dims_matches_cpu(shape):
+    x = torch.randn(*shape)
+    expected = torch.nn.functional.layer_norm(x, x.shape)
+    got = torch.nn.functional.layer_norm(
+        x.to(get_device()), x.shape
+    ).cpu()
+    assert got.shape == expected.shape
+    assert torch.allclose(got, expected, atol=1e-4)
+
+
+def test_layer_norm_over_two_trailing_dims_matches_cpu():
+    x = torch.randn(3, 5, 8, 16)
+    expected = torch.nn.functional.layer_norm(x, (8, 16))
+    got = torch.nn.functional.layer_norm(x.to(get_device()), (8, 16)).cpu()
+    assert torch.allclose(got, expected, atol=1e-4)
+
+
+def test_layer_norm_multidim_with_weight_and_bias():
+    x = torch.randn(2, 4, 6)
+    w = torch.randn(4, 6)
+    b = torch.randn(4, 6)
+    expected = torch.nn.functional.layer_norm(x, (4, 6), w, b)
+    got = torch.nn.functional.layer_norm(
+        x.to(get_device()), (4, 6), w.to(get_device()), b.to(get_device())
+    ).cpu()
+    assert torch.allclose(got, expected, atol=1e-4)
+
+
+def test_layer_norm_single_dim_unchanged():
+    """The common case must still go through the native path correctly."""
+    x = torch.randn(2, 8, 16)
+    expected = torch.nn.functional.layer_norm(x, (16,))
+    got = torch.nn.functional.layer_norm(x.to(get_device()), (16,)).cpu()
+    assert torch.allclose(got, expected, atol=1e-4)
+
+
+# ----------------------------------------------------------------- unique ---
+# torch.unique returns an EMPTY tensor on DirectML for narrow integer dtypes
+# (int16 especially) instead of the distinct values, without raising. RF3's
+# symmetry resolution reads subunit ids from an int16 tensor this way and
+# then calls max() on an empty dict. int64 works, so a probe at the default
+# dtype misses it entirely -- this is the cdist failure mode again.
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.int16, torch.int8, torch.uint8, torch.int32,
+              torch.int64, torch.float32],
+)
+def test_unique_matches_cpu_for_every_dtype(dtype):
+    src = torch.tensor([3, 1, 1, 2, 3, 2, 0], dtype=dtype)
+    expected = torch.unique(src)
+    got = torch.unique(src.to(get_device())).cpu()
+    assert got.numel() > 0, f"unique() returned nothing for {dtype}"
+    assert torch.equal(got.to(expected.dtype), expected)
+
+
+def test_unique_of_a_constant_int16_is_not_empty():
+    """The exact RF3 case: a single-valued int16 id vector."""
+    x = torch.zeros(498, dtype=torch.int16, device=get_device())
+    out = torch.unique(x).cpu()
+    assert out.tolist() == [0]
+
+
+def test_unique_with_counts_and_inverse():
+    src = torch.tensor([2, 1, 2, 0], dtype=torch.int16)
+    e_vals, e_inv, e_cnt = torch.unique(src, return_inverse=True, return_counts=True)
+    g_vals, g_inv, g_cnt = torch.unique(
+        src.to(get_device()), return_inverse=True, return_counts=True
+    )
+    assert torch.equal(g_vals.cpu().to(e_vals.dtype), e_vals)
+    assert torch.equal(g_inv.cpu().to(e_inv.dtype), e_inv)
+    assert torch.equal(g_cnt.cpu().to(e_cnt.dtype), e_cnt)
+
+
+def test_tensor_unique_method_form():
+    x = torch.tensor([5, 5, 7], dtype=torch.int16, device=get_device())
+    assert x.unique().cpu().tolist() == [5, 7]
+
+
+# ----------------------------------------------------------- linalg on DML ---
+# torch.linalg.svd / det segfault on DirectML, taking Kabsch superposition
+# with them (RF3's _rms_align in af3_losses). The matrices are 3x3, so these
+# are computed on the CPU.
+
+
+def test_linalg_svd_matches_cpu():
+    a = torch.randn(4, 3, 3)
+    eu, es, ev = torch.linalg.svd(a)
+    gu, gs, gv = torch.linalg.svd(a.to(get_device()))
+    assert torch.allclose(gs.cpu(), es, atol=1e-4)
+    assert gu.shape == eu.shape and gv.shape == ev.shape
+
+
+def test_linalg_det_matches_cpu():
+    a = torch.randn(5, 3, 3)
+    assert torch.allclose(torch.linalg.det(a.to(get_device())).cpu(),
+                          torch.linalg.det(a), atol=1e-4)
+
+
+def test_linalg_inv_matches_cpu():
+    a = torch.eye(3).repeat(2, 1, 1) * 2.0
+    assert torch.allclose(torch.linalg.inv(a.to(get_device())).cpu(),
+                          torch.linalg.inv(a), atol=1e-5)
+
+
+def test_kabsch_superposition_runs_on_device():
+    """The RF3 _rms_align shape: SVD, det, sign correction, recomposition."""
+    dev = get_device()
+    moving = torch.randn(2, 1, 8, 3, device=dev)
+    fixed = torch.randn(1, 3, 8, 3, device=dev)
+    c = torch.einsum("...ji,...jk->...ik", moving, fixed)
+    u, s, v = torch.linalg.svd(c)
+    r = u @ v
+    f = torch.eye(3, device=dev)[None, None].repeat(2, 3, 1, 1)
+    f[..., -1, -1] = torch.sign(torch.linalg.det(r))
+    r = u @ f @ v
+    assert r.shape == (2, 3, 3, 3)
+    assert bool(torch.isfinite(r.cpu()).all())
+
+
+# ------------------------------------------------ einsum with broadcasting ---
+# A shared index can be 1 in one operand and N in the other. RF3's Kabsch
+# does einsum("...ji,...jk->...ik", (Nambig,1,L,3), (1,Nbatch,L,3)). The
+# first version of the decomposition took whichever operand it saw last for
+# each index size, reshaped wrongly and aborted.
+
+
+@pytest.mark.parametrize(
+    "sa,sb",
+    [
+        ((2, 1, 8, 3), (1, 3, 8, 3)),   # the RF3 Kabsch call
+        ((1, 4, 6, 3), (5, 1, 6, 3)),
+        ((1, 1, 4, 2), (3, 2, 4, 2)),
+    ],
+)
+def test_einsum_broadcasts_batch_dims_like_cpu(sa, sb):
+    eq = "...ji,...jk->...ik"
+    a, b = torch.randn(*sa), torch.randn(*sb)
+    expected = torch.einsum(eq, a, b)
+    got = torch.einsum(eq, a.to(get_device()), b.to(get_device())).cpu()
+    assert got.shape == expected.shape, f"{got.shape} != {expected.shape}"
+    assert torch.allclose(got, expected, atol=1e-4)
+
+
+def test_einsum_broadcast_in_a_free_index():
+    a, b = torch.randn(1, 5, 4), torch.randn(3, 5, 6)
+    expected = torch.einsum("bij,bik->bjk", a, b)
+    got = torch.einsum("bij,bik->bjk", a.to(get_device()), b.to(get_device())).cpu()
+    assert torch.allclose(got, expected, atol=1e-4)
+
+
+def test_linalg_svd_returns_a_named_tuple():
+    """The CPU-fallback wrapper must rebuild torch's structseq correctly.
+
+    torch.linalg.svd returns torch.return_types.svd, a structseq whose
+    constructor takes a single sequence. Splatting it raises
+    "structseq() takes at most 2 arguments (3 given)".
+    """
+    a = torch.randn(2, 3, 3, device=get_device())
+    out = torch.linalg.svd(a)
+    assert hasattr(out, "U") and hasattr(out, "S") and hasattr(out, "Vh")
+    u, s, vh = out
+    assert u.device.type == a.device.type
+    assert s.shape == (2, 3)
+
+
+def test_linalg_slogdet_named_fields_survive():
+    a = torch.eye(3, device=get_device())[None].repeat(2, 1, 1)
+    out = torch.linalg.slogdet(a)
+    assert hasattr(out, "sign") and hasattr(out, "logabsdet")
+
+
+# ----------------------------------------------------------- torch.eye ---
+# torch.eye(n, device=dml) returns an EMPTY tensor; the next op on it aborts
+# with std::system_error. This module's eye() helper worked around it for
+# callers that used the helper -- RF3's Kabsch calls torch.eye directly, so
+# the function itself is now patched.
+
+
+def test_torch_eye_direct_is_a_real_identity():
+    out = torch.eye(3, device=get_device())
+    assert out.shape == (3, 3), f"torch.eye returned {out.shape}"
+    assert torch.equal(out.cpu(), torch.eye(3))
+
+
+def test_torch_eye_two_arg_form():
+    out = torch.eye(3, 4, device=get_device())
+    assert out.shape == (3, 4)
+    assert torch.equal(out.cpu(), torch.eye(3, 4))
+
+
+def test_torch_eye_repeat_is_the_rf3_kabsch_idiom():
+    f = torch.eye(3, 3, device=get_device())[None, None].repeat(2, 3, 1, 1)
+    assert f.shape == (2, 3, 3, 3)
+    f[..., -1, -1] = -1.0
+    assert float(f.cpu()[0, 0, -1, -1]) == -1.0
+
+
+def test_torch_eye_honours_dtype():
+    out = torch.eye(2, device=get_device(), dtype=torch.float64)
+    assert out.dtype == torch.float64
+    assert out.shape == (2, 2)

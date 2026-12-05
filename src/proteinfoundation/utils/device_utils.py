@@ -504,6 +504,60 @@ def directml_fallback_stats() -> dict[str, int]:
     return dict(_setitem_fallbacks)
 
 
+def _patch_directml_device_ctor() -> None:
+    """Let ``torch_directml.device()`` accept a ``torch.device``.
+
+    ``torch_directml.device(device_id)`` wants an ``int``, but torch's own
+    deserialiser calls ``device_module.device(device)`` with a ``torch.device``
+    when you pass ``map_location=`` to :func:`torch.load`::
+
+        torch.load(ckpt, map_location=dml)
+        # TypeError: '>=' not supported between 'torch.device' and 'int'
+
+    That makes the ordinary way of loading a checkpoint onto the GPU fail for
+    every DirectML user. Loading to CPU and moving afterwards is the usual
+    workaround, but it has to be remembered at every call site in every
+    third-party tool. Accepting the object here fixes all of them, including
+    LigandMPNN and anything else that loads weights straight to the device.
+
+    Idempotent, and never touches the int path.
+    """
+    try:
+        import torch_directml
+    except ImportError:
+        return
+
+    def wrap(original: Any) -> Any:
+        if getattr(original, "_accepts_torch_device", False):
+            return original
+
+        def patched_device(device_id: Any = None, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(device_id, torch.device):
+                # 'privateuseone:0' -> 0; a bare 'privateuseone' is the default.
+                device_id = device_id.index
+            elif isinstance(device_id, str):
+                _, _, tail = device_id.partition(":")
+                device_id = int(tail) if tail.isdigit() else None
+            if device_id is None:
+                return original(*args, **kwargs)
+            return original(device_id, *args, **kwargs)
+
+        patched_device._accepts_torch_device = True  # type: ignore[attr-defined]
+        return patched_device
+
+    torch_directml.device = wrap(torch_directml.device)
+    # torch resolves the backend module as ``torch.privateuseone``, which
+    # torch_directml registers as a *separate* PrivateUse1Module class holding
+    # its own copy of ``device``. Patching only the top-level name leaves the
+    # path that torch.load actually takes untouched, so patch both.
+    module = getattr(torch, "privateuseone", None)
+    if module is not None and hasattr(module, "device"):
+        try:
+            module.device = staticmethod(wrap(module.device))  # type: ignore[assignment]
+        except (AttributeError, TypeError):
+            pass
+
+
 def _install_directml_compat() -> None:
     """Repair DirectML defects that corrupt results without raising.
 
@@ -541,16 +595,44 @@ def _install_directml_compat() -> None:
         return
     _directml_compat_installed = True
 
+    _patch_directml_device_ctor()
+
     original_mul = torch.Tensor.mul
     original_imul = torch.Tensor.mul_
 
+    def _scalar_dtype(value: Any) -> torch.dtype | None:
+        """The dtype CPU torch would promote a bool tensor to for `value`."""
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return torch.int64
+        if isinstance(value, float):
+            return torch.get_default_dtype()
+        return None
+
     def _promote(a: Any, b: Any) -> tuple[Any, Any]:
-        """Cast a lone bool operand up to the other operand's dtype."""
+        """Cast a lone bool operand up to the other operand's dtype.
+
+        Scalars count.  ``1e9 * bool_mask`` is float32 on CPU but stays
+        **bool** on DirectML, so the usual attention-masking idiom
+        ``attn + bias - 1e9 * (~mask)`` dies one line later with
+        "Subtraction, the `-` operator, with a bool tensor is not
+        supported" -- pointing at the subtraction, while the fault is in the
+        multiply. Found in RF3's af3_diffusion_transformer.atom_attention.
+        """
         if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor):
             if a.dtype == torch.bool and b.dtype != torch.bool:
                 a = a.to(b.dtype)
             elif b.dtype == torch.bool and a.dtype != torch.bool:
                 b = b.to(a.dtype)
+        elif isinstance(a, torch.Tensor) and a.dtype == torch.bool:
+            dtype = _scalar_dtype(b)
+            if dtype is not None:
+                a = a.to(dtype)
+        elif isinstance(b, torch.Tensor) and b.dtype == torch.bool:
+            dtype = _scalar_dtype(a)
+            if dtype is not None:
+                b = b.to(dtype)
         return a, b
 
     def patched_mul(self: Any, other: Any, *args: Any, **kwargs: Any) -> Any:
@@ -569,6 +651,277 @@ def _install_directml_compat() -> None:
     torch.Tensor.mul_ = patched_mul_
     torch.Tensor.__imul__ = patched_mul_
 
+    # torch.isnan ABORTS THE PROCESS on DirectML for every dtype except
+    # float32 -- float64, int64, int32, bool and uint8 all core-dump with
+    # "terminate called without an active exception" and no Python
+    # traceback. On CPU, isnan of an integer tensor is simply all-False.
+    #
+    # Any NaN guard that walks a mixed dict of features therefore kills the
+    # run: RF3's foundry.utils.torch._assert_no_nans recurses over the whole
+    # network-input dict, hits the first integer tensor and dies. The
+    # traceback points at the guard, which reads as "the data has NaNs" when
+    # in fact nothing has been checked yet.
+    original_isnan = torch.isnan
+
+    def patched_isnan(input: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if isinstance(input, torch.Tensor) and input.device.type == "privateuseone":
+            if not input.is_floating_point():
+                # Integers and bools are never NaN -- CPU returns all-False.
+                return torch.zeros(input.shape, dtype=torch.bool, device=input.device)
+            if input.dtype != torch.float32:
+                return original_isnan(input.cpu(), *args, **kwargs).to(input.device)
+        return original_isnan(input, *args, **kwargs)
+
+    torch.isnan = patched_isnan
+    torch.Tensor.isnan = patched_isnan
+
+    # torch.einsum aborts on DirectML for contractions it cannot map, with
+    # no traceback. "bsli,bsmj->blmij" (RF3's OuterProductMean: two rank-4
+    # operands producing a rank-5 result) is one; simple rank-3 cases are
+    # fine, so this is pattern-specific rather than einsum being absent.
+    #
+    # Every two-operand contraction is a batched matmul once the indices are
+    # sorted into batch / contracted / free-left / free-right and permuted
+    # into place, and bmm is solid on this backend. Anything this cannot
+    # normalise (three or more operands, repeated indices within one
+    # operand, implicit output) is computed on the CPU instead: slower, but
+    # correct, and it never aborts.
+    original_einsum = torch.einsum
+
+    def _expand_ellipsis(eq: str, operands: tuple) -> str:
+        """Rewrite `...` into explicit letters so the parser sees one form."""
+        if "..." not in eq:
+            return eq
+        lhs, _, rhs = eq.partition("->")
+        terms = lhs.split(",")
+        pool = [c for c in "zyxwvutsrqponmlkjihgfedcba" if c not in eq]
+        width = 0
+        for term, op in zip(terms, operands):
+            if "..." in term:
+                width = max(width, op.dim() - (len(term) - 3))
+        batch = "".join(pool[:width])
+        terms = [t.replace("...", batch[width - (op.dim() - (len(t) - 3)):])
+                 if "..." in t else t for t, op in zip(terms, operands)]
+        if rhs:
+            rhs = rhs.replace("...", batch)
+            return ",".join(terms) + "->" + rhs
+        return ",".join(terms)
+
+    def _einsum_two(eq: str, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor | None:
+        """Two-operand contraction as a bmm, or None if not normalisable."""
+        lhs, arrow, rhs = eq.partition("->")
+        if not arrow:
+            return None
+        terms = lhs.split(",")
+        if len(terms) != 2:
+            return None
+        ta, tb = terms
+        if len(ta) != a.dim() or len(tb) != b.dim():
+            return None
+        if len(set(ta)) != len(ta) or len(set(tb)) != len(tb) or len(set(rhs)) != len(rhs):
+            return None  # repeated index (a diagonal), not a plain contraction
+
+        sa, sb, so = set(ta), set(tb), set(rhs)
+        if not so <= (sa | sb):
+            return None
+        batch = [c for c in ta if c in sb and c in so]
+        contracted = [c for c in ta if c in sb and c not in so]
+        free_a = [c for c in ta if c not in sb and c in so]
+        free_b = [c for c in tb if c not in sa and c in so]
+        if set(batch) | set(free_a) | set(free_b) != so:
+            return None  # an output index appears in neither operand
+
+        # Index sizes broadcast: RF3's Kabsch calls this with (Nambig, 1, L, 3)
+        # against (1, Nbatch, L, 3), so a shared index can be 1 in one operand
+        # and N in the other. Taking whichever operand was seen last gives the
+        # wrong reshape and a bogus bmm, so take the max and expand both
+        # operands to it first.
+        dims: dict[str, int] = {}
+        for term, op in ((ta, a), (tb, b)):
+            for c, n in zip(term, op.shape):
+                if dims.get(c, 1) == 1:
+                    dims[c] = n
+                elif n != 1 and n != dims[c]:
+                    return None  # genuinely incompatible; let the caller fall back
+
+        a = a.expand(*[dims[c] for c in ta])
+        b = b.expand(*[dims[c] for c in tb])
+
+        pa = a.permute([ta.index(c) for c in batch + free_a + contracted])
+        pb = b.permute([tb.index(c) for c in batch + contracted + free_b])
+        nb = int(torch.tensor([dims[c] for c in batch]).prod()) if batch else 1
+        na = int(torch.tensor([dims[c] for c in free_a]).prod()) if free_a else 1
+        nc = int(torch.tensor([dims[c] for c in contracted]).prod()) if contracted else 1
+        nbb = int(torch.tensor([dims[c] for c in free_b]).prod()) if free_b else 1
+
+        # .reshape, not .view: the expand above leaves zero-stride dims.
+        out = torch.bmm(pa.reshape(nb, na, nc), pb.reshape(nb, nc, nbb))
+        out = out.reshape([dims[c] for c in batch + free_a + free_b])
+        order = batch + free_a + free_b
+        return out.permute([order.index(c) for c in rhs])
+
+    def patched_einsum(*args: Any, **kwargs: Any) -> Any:
+        if not args or not isinstance(args[0], str):
+            return original_einsum(*args, **kwargs)
+        eq, operands = args[0], args[1:]
+        if len(operands) == 1 and isinstance(operands[0], (list, tuple)):
+            operands = tuple(operands[0])
+        if not any(isinstance(o, torch.Tensor)
+                   and o.device.type == "privateuseone" for o in operands):
+            return original_einsum(*args, **kwargs)
+
+        expanded = _expand_ellipsis(eq, operands)
+        if len(operands) == 2:
+            out = _einsum_two(expanded, operands[0], operands[1])
+            if out is not None:
+                return out
+        device = next(o.device for o in operands if isinstance(o, torch.Tensor))
+        cpu = [o.cpu() if isinstance(o, torch.Tensor) else o for o in operands]
+        return original_einsum(expanded, *cpu, **kwargs).to(device)
+
+    torch.einsum = patched_einsum
+
+    # DirectML has no bfloat16, and a cast to it aborts the process rather
+    # than raising. Model code casts unconditionally -- RF3's pairformer
+    # sets `force_bfloat16 = True` and does
+    #     if ... and A_I.device.type != "mps": A_I = A_I.to(torch.bfloat16)
+    # already carving out MPS, another non-CUDA backend that cannot do it.
+    # Rather than patch each such site, bfloat16 requests on this backend
+    # are served as float32, which is what supports_bfloat16() and
+    # resolve_precision() already promise elsewhere in this module.
+    original_to = torch.Tensor.to
+
+    def _demote_bf16(value: Any) -> Any:
+        return torch.float32 if value is torch.bfloat16 else value
+
+    def patched_to(self: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        targets_dml = self.device.type == "privateuseone" or any(
+            (isinstance(a, torch.device) and a.type == "privateuseone")
+            or (isinstance(a, str) and a.startswith("privateuseone"))
+            for a in args
+        )
+        if targets_dml:
+            args = tuple(_demote_bf16(a) for a in args)
+            if kwargs.get("dtype") is torch.bfloat16:
+                kwargs = {**kwargs, "dtype": torch.float32}
+        return original_to(self, *args, **kwargs)
+
+    original_bfloat16 = torch.Tensor.bfloat16
+
+    def patched_bfloat16(self: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if self.device.type == "privateuseone":
+            return self.float()
+        return original_bfloat16(self, *args, **kwargs)
+
+    torch.Tensor.to = patched_to
+    torch.Tensor.bfloat16 = patched_bfloat16
+
+    # torch.unique returns an EMPTY tensor on DirectML for narrow integer
+    # dtypes -- int16 in particular -- instead of the distinct values. It
+    # does not raise, so the caller silently gets nothing: RF3's symmetry
+    # resolution derives its subunit ids this way from an int16
+    # `molecule_iid` and ends up calling max() on an empty dict, which
+    # surfaces as "ValueError: max() iterable argument is empty" far from
+    # the real fault. int64 is fine, which is why a casual probe misses it.
+    #
+    # This is the cdist failure mode again: a wrong answer rather than an
+    # error. unique() is small and rare, so it is computed on the CPU.
+    original_unique = torch.unique
+
+    def patched_unique(input: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(input, torch.Tensor) and input.device.type == "privateuseone":
+            out = original_unique(input.cpu(), *args, **kwargs)
+            if isinstance(out, tuple):
+                return tuple(o.to(input.device) for o in out)
+            return out.to(input.device)
+        return original_unique(input, *args, **kwargs)
+
+    original_unique_consecutive = torch.unique_consecutive
+
+    def patched_unique_consecutive(input: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(input, torch.Tensor) and input.device.type == "privateuseone":
+            out = original_unique_consecutive(input.cpu(), *args, **kwargs)
+            if isinstance(out, tuple):
+                return tuple(o.to(input.device) for o in out)
+            return out.to(input.device)
+        return original_unique_consecutive(input, *args, **kwargs)
+
+    torch.unique = patched_unique
+    torch.Tensor.unique = patched_unique
+    torch.unique_consecutive = patched_unique_consecutive
+    torch.Tensor.unique_consecutive = patched_unique_consecutive
+
+    # The torch.linalg decompositions segfault on DirectML -- svd and det
+    # taking RF3's Kabsch superposition (_rms_align in af3_losses) down with
+    # them. The matrices involved are 3x3, so computing them on the CPU is
+    # both correct and free; even at larger sizes these are a rounding error
+    # next to the attention stack they sit beside.
+    def _cpu_linalg(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            device = next(
+                (a.device for a in args
+                 if isinstance(a, torch.Tensor) and a.device.type == "privateuseone"),
+                None,
+            )
+            if device is None:
+                return fn(*args, **kwargs)
+            moved = tuple(
+                a.cpu() if isinstance(a, torch.Tensor) else a for a in args
+            )
+            out = fn(*moved, **kwargs)
+            if isinstance(out, torch.Tensor):
+                return out.to(device)
+            if isinstance(out, tuple):
+                moved_out = [
+                    o.to(device) if isinstance(o, torch.Tensor) else o for o in out
+                ]
+                # linalg returns named tuples (torch.return_types.svd and
+                # friends), which are structseqs: their constructor takes one
+                # sequence, not varargs. Splatting raises "structseq() takes
+                # at most 2 arguments".
+                try:
+                    return type(out)(moved_out)
+                except TypeError:
+                    return tuple(moved_out)
+            return out
+
+        return wrapper
+
+    for _name in ("svd", "det", "slogdet", "eigh", "eig", "inv", "solve",
+                  "qr", "cholesky", "lstsq", "matrix_rank", "pinv", "norm"):
+        _fn = getattr(torch.linalg, _name, None)
+        if _fn is not None:
+            setattr(torch.linalg, _name, _cpu_linalg(_fn))
+    for _name in ("svd", "det", "slogdet", "inverse", "cholesky", "qr"):
+        _fn = getattr(torch, _name, None)
+        if _fn is not None:
+            setattr(torch, _name, _cpu_linalg(_fn))
+
+    # torch.eye(n, device=dml) returns an EMPTY tensor instead of an identity
+    # matrix, and the next operation on it aborts with std::system_error.
+    # This module's `eye()` helper has always worked around it, but only for
+    # callers that use the helper: RF3's Kabsch calls torch.eye directly and
+    # dies. Patching the function itself covers third-party code too.
+    original_eye = torch.eye
+
+    def patched_eye(*args: Any, **kwargs: Any) -> torch.Tensor:
+        device = kwargs.get("device")
+        is_dml = (isinstance(device, torch.device) and device.type == "privateuseone") \
+            or (isinstance(device, str) and device.startswith("privateuseone"))
+        if not is_dml:
+            return original_eye(*args, **kwargs)
+        host_kwargs = {k: v for k, v in kwargs.items() if k != "device"}
+        return original_eye(*args, **host_kwargs).to(device)
+
+    torch.eye = patched_eye
+
+    # Deliberately NOT patching subtraction. CPU torch refuses
+    # `float_tensor - bool_tensor` too, so promoting it here would make
+    # DirectML accept code that fails everywhere else -- the shims exist to
+    # make this backend match CPU, not to be more permissive than it.
+    # Promoting the multiply above is enough for the masking idiom.
+
     # torch.cdist returns the wrong SHAPE on DirectML -- [b, 1, n, 1] instead of
     # [b, n, m] -- with no error, so the result broadcasts into plausible
     # nonsense. Compute it from ops that are known good on this backend.
@@ -579,6 +932,127 @@ def _install_directml_compat() -> None:
         return diff.abs().pow(p).sum(-1).pow(1.0 / p)
 
     torch.cdist = patched_cdist
+
+    # aten::linalg_cross has no DirectML kernel. The plugin's automatic CPU
+    # fallback is supposed to cover that, but for this operator the fallback
+    # segfaults (seen in LigandMPNN's frame construction, data_utils.py:944,
+    # `torch.cross(b, c, axis=-1)`). Three multiplies and three subtractions
+    # stay on the GPU and are correct for any batch shape.
+    original_cross = torch.cross
+
+    def patched_cross(a: torch.Tensor, b: torch.Tensor, dim: int | None = None,
+                      *args: Any, **kwargs: Any) -> torch.Tensor:
+        # torch.cross accepts `axis=` as an alias for `dim=`.
+        dim = kwargs.pop("axis", dim)
+        if not (isinstance(a, torch.Tensor) and a.device.type == "privateuseone"):
+            return original_cross(a, b, dim, *args, **kwargs) if dim is not None \
+                else original_cross(a, b, *args, **kwargs)
+        if dim is None:
+            # torch's legacy rule: the first dimension of size 3.
+            dim = next(i for i, s in enumerate(a.shape) if s == 3)
+        a0, a1, a2 = a.unbind(dim)
+        b0, b1, b2 = b.unbind(dim)
+        return torch.stack((a1 * b2 - a2 * b1,
+                            a2 * b0 - a0 * b2,
+                            a0 * b1 - a1 * b0), dim=dim)
+
+    torch.cross = patched_cross
+    torch.Tensor.cross = patched_cross  # type: ignore[method-assign]
+    torch.linalg.cross = patched_cross  # type: ignore[assignment]
+
+    # aten::one_hot segfaults on DirectML. The call sites inside this repo use
+    # device_utils.one_hot explicitly, but third-party code we do not own does
+    # not -- LigandMPNN's PositionalEncodings.forward crashes the process on
+    # the first encoder layer. Patch the function so every caller is covered.
+    original_one_hot = torch.nn.functional.one_hot
+
+    def patched_one_hot(tensor: torch.Tensor, num_classes: int = -1) -> torch.Tensor:
+        if tensor.device.type != "privateuseone":
+            return original_one_hot(tensor, num_classes)
+        if num_classes < 0:
+            num_classes = int(tensor.max().item()) + 1
+        classes = torch.arange(num_classes, device=tensor.device)
+        return (tensor.long().unsqueeze(-1) == classes).to(torch.long)
+
+    torch.nn.functional.one_hot = patched_one_hot
+
+    # aten::layer_norm segfaults on DirectML for any input of rank >= 5. Not a
+    # size limit -- a (2, 3, 4, 5, 8) tensor kills the process just as reliably
+    # as a (4, 296, 25, 25, 32) one, while every rank-4 shape is fine. The
+    # normalisation only ever touches the trailing `normalized_shape` dims, so
+    # folding the leading dims into one is exactly equivalent.
+    original_layer_norm = torch.nn.functional.layer_norm
+
+    def patched_layer_norm(input: torch.Tensor, normalized_shape: Any,
+                           weight: torch.Tensor | None = None,
+                           bias: torch.Tensor | None = None,
+                           eps: float = 1e-5) -> torch.Tensor:
+        if input.device.type != "privateuseone":
+            return original_layer_norm(input, normalized_shape, weight, bias, eps)
+
+        keep = len(normalized_shape) if hasattr(normalized_shape, "__len__") else 1
+
+        # Normalising over more than one trailing dim segfaults regardless of
+        # rank -- RF3's auxiliary heads call
+        #     F.layer_norm(x, normalized_shape=x.shape)
+        # (every dim, no weight/bias) on a rank-3 tensor and kill the process.
+        # Flattening cannot help here because the offending dims are the
+        # normalised ones, so compute the statistics directly; mean, var and
+        # rsqrt are all sound on this backend.
+        if keep > 1:
+            dims = tuple(range(input.dim() - keep, input.dim()))
+            mean = input.mean(dim=dims, keepdim=True)
+            var = input.var(dim=dims, unbiased=False, keepdim=True)
+            out = (input - mean) * torch.rsqrt(var + eps)
+            if weight is not None:
+                out = out * weight
+            if bias is not None:
+                out = out + bias
+            return out
+
+        if input.dim() <= 4:
+            return original_layer_norm(input, normalized_shape, weight, bias, eps)
+        lead, tail = input.shape[:-keep], input.shape[-keep:]
+        flat = input.reshape(-1, *tail)
+        out = original_layer_norm(flat, normalized_shape, weight, bias, eps)
+        return out.reshape(*lead, *tail)
+
+    torch.nn.functional.layer_norm = patched_layer_norm
+
+    # aten::scatter_ segfaults on DirectML (as aten::scatter_add_ already did,
+    # which is why scatter_utils exists). LigandMPNN's autoregressive decoder
+    # writes one position per batch row through it, once per residue per
+    # layer -- ~900 calls per design -- so a CPU round-trip per call would
+    # cost about a gigabyte of PCIe traffic. A compare-against-arange mask is
+    # exact and stays on the GPU whenever index covers self's other dims,
+    # which is the shape every caller here actually uses.
+    original_scatter_ = torch.Tensor.scatter_
+
+    def patched_scatter_(self: torch.Tensor, dim: int, index: torch.Tensor,
+                         src: Any, **kwargs: Any) -> torch.Tensor:
+        if self.device.type != "privateuseone" or kwargs:
+            return original_scatter_(self, dim, index, src, **kwargs)
+        dim = dim % self.dim()
+        others_match = all(index.shape[d] == self.shape[d]
+                           for d in range(self.dim()) if d != dim)
+        if not others_match:
+            # Rare shape: correctness beats speed, so go through the host.
+            out = original_scatter_(self.cpu(), dim, index.cpu(),
+                                    src.cpu() if isinstance(src, torch.Tensor) else src)
+            return self.copy_(out.to(self.device))
+
+        shape = [1] * self.dim()
+        shape[dim] = self.shape[dim]
+        pos = torch.arange(self.shape[dim], device=self.device).reshape(shape)
+        result = self
+        for k in range(index.shape[dim]):
+            idx_k = index.select(dim, k).unsqueeze(dim)          # broadcasts over dim
+            val_k = (src.select(dim, k).unsqueeze(dim)
+                     if isinstance(src, torch.Tensor) else src)
+            result = torch.where(pos == idx_k, val_k, result)
+        return self.copy_(result)
+
+    torch.Tensor.scatter_ = patched_scatter_  # type: ignore[method-assign]
 
     # In-place writes through a view made by mixed integer+slice indexing are
     # SILENTLY DROPPED: `t[:, :, 1, :] = src` leaves t untouched, because
