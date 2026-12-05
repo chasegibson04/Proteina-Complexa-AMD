@@ -113,6 +113,13 @@ complexa generate configs/search_ligand_binder_local_pipeline.yaml \
 doesn't include. The search algorithms other than `single-pass` need a
 reward, so use those with the full install.
 
+Leave `USE_V2_COMPLEXA_ARCH` at `False` for the protein and ligand
+checkpoints. Only the AME pipeline uses `True`, and its config sets it for
+you. If it's wrong, the checkpoint still loads without an error, but every
+structure comes out collapsed. Running
+`python -m script_utils.gpu_time.validate_backend_outputs <output dir>` on
+your results catches this and other silent failures.
+
 `complexa design` runs generation, evaluation and analysis in one go.
 Evaluation refolds the designs with ESMFold, AlphaFold2 or RF3, so it needs
 the full install and those models' weights.
