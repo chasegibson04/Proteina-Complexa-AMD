@@ -177,12 +177,16 @@ source "$VENV_DIR/.venv/bin/activate"
 echo "      Python: $(which python)"
 
 # ------------------------------------------------------------------------------
-# 3. Install PyTorch with CUDA 12.6
+# 3. Install PyTorch for the selected backend
 # ------------------------------------------------------------------------------
 echo "[3/7] Installing PyTorch ($TORCH_SPEC)..."
-uv pip install --constraint "$CONSTRAINTS" "$TORCH_SPEC" --index-url "$TORCH_INDEX"
+# unsafe-best-match: pyproject.toml lists the CUDA index under [tool.uv], and
+# uv otherwise stops at the first index that has any torch at all.
+uv pip install --constraint "$CONSTRAINTS" --index-strategy unsafe-best-match \
+    "$TORCH_SPEC" --index-url "$TORCH_INDEX"
 if [ "$BACKEND" = directml ]; then
-    uv pip install --constraint "$CONSTRAINTS" torch-directml
+    uv pip install --constraint "$CONSTRAINTS" --index-strategy unsafe-best-match \
+        --extra-index-url "$TORCH_INDEX" torch-directml
 fi
 
 # ------------------------------------------------------------------------------
