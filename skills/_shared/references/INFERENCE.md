@@ -147,6 +147,38 @@ For the full config structure, pipeline YAML examples, and every configurable pa
 
 ## Running Locally
 
+### Environment prerequisites
+
+Run commands from the repo root in the installed environment. Create `.env`
+with `complexa init`, edit the local paths, then run `complexa init uv` and
+`source env.sh`. Source `env.sh` again in each new shell. For bundled targets,
+`LOCAL_DATA_PATH` should point to the repo's `assets` directory.
+
+Download the Complexa model for the pipeline: `--complexa` for protein,
+`--complexa-ligand` for ligand, or `--complexa-ame` for AME. Each includes its
+autoencoder. `complexa download --all` downloads community models only.
+The local pipeline YAMLs also contain checkpoint paths; update those or pass
+overrides if your weights aren't in `./ckpts`.
+
+The examples using `complexa design` need the full dependencies, model weights,
+and external tools selected by their reward and evaluation configs. A minimal
+install can run ligand generation without rewards:
+
+```bash
+complexa generate configs/search_ligand_binder_local_pipeline.yaml \
+    ++run_name=ligand_test \
+    ++generation.task_name=39_7V11_LIGAND \
+    ++generation.search.algorithm=single-pass \
+    ++generation.reward_model=null \
+    ++generation.dataloader.dataset.nres.nsamples=8 \
+    ++generation.dataloader.batch_size=8
+```
+
+Use `USE_V2_COMPLEXA_ARCH=False` for the released protein and ligand models;
+the AME config sets it to `True`. Non-CUDA validation in this fork covers
+ligand generation and backend operations, not every reward, evaluation, or
+training workflow.
+
 ### Quick Start
 
 ```bash
@@ -186,7 +218,7 @@ The same stage commands work for all pipeline configs -- just substitute the con
 
 ```bash
 # Verbose mode (show output instead of logging to file)
-complexa design configs/search_binder_local_pipeline.yaml --verbose
+complexa design --verbose configs/search_binder_local_pipeline.yaml
 
 # Override any config parameter with ++key=value
 complexa design configs/search_binder_local_pipeline.yaml \
@@ -349,7 +381,7 @@ target_dict_cfg:
     target_input: A1-200
     binder_length: [60, 120]
     pdb_id: 2xyz
-    res_name: LIG               # Ligand residue name in PDB
+    ligand: LIG                 # Ligand residue name in PDB
     ligand_only: false           # Whether the target is ligand-only
     SMILES: "CCO"               # SMILES string for the ligand
     use_bonds_from_file: true    # Use bond topology from PDB
@@ -392,7 +424,7 @@ complexa download --status
 ### Config Validation Failures
 
 ```bash
-complexa validate design configs/search_binder_local_pipeline.yaml --verbose
+complexa validate design configs/search_binder_local_pipeline.yaml
 ```
 
 ### RF3 Environment Variables

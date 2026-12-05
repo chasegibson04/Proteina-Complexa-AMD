@@ -60,6 +60,7 @@ Motif scaffolding without ligands. Motif PDBs are referenced via `$DATA_PATH/mot
 ### Example: cleaning with atomworks
 
 ```python
+import numpy
 from atomworks.io import load_any, to_pdb_file
 
 atom_array = load_any("M0024_1nzy.pdb")[0]

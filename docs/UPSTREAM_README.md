@@ -1,6 +1,8 @@
-> This is the upstream NVIDIA README, kept as-is for reference. Everything here
-> applies to this fork; for AMD GPUs and CPU-only machines start with the
-> [main README](../README.md) and the [AMD/CPU guide](AMD_GPU_AND_CPU.md).
+> NVIDIA's README is retained here for the method, models, and upstream workflows,
+> with local links and setup examples adjusted for this fork. For AMD/CPU
+> installation and the tested generation example, use the [main README](../README.md)
+> and [backend guide](AMD_GPU_AND_CPU.md). Full evaluation and training examples
+> have additional requirements and aren't validated by the AMD inference tests.
 
 # Scaling Atomistic Protein Binder Design with Generative Pretraining and Test-Time Compute (ICLR 2026 Oral Presentation)
 
@@ -162,10 +164,12 @@ The container activates the UV environment automatically. AF2, RF3, DSSP, and SC
 ### Post-Installation Setup
 
 ```bash
-# Initialize environment configuration
+# Create .env, then edit the local paths before continuing
 complexa init
+complexa init uv       # Use docker instead of uv for the Docker runtime
+source env.sh
 
-# Download required model weights
+# Select the required Complexa and community weights
 complexa download
 ```
 
@@ -291,7 +295,10 @@ complexa validate design configs/search_binder_local_pipeline.yaml
 # 1. Setup
 source .venv/bin/activate
 complexa init
-complexa download --all
+# Edit .env: set the code, data, checkpoint, and tool paths
+complexa init uv
+source env.sh
+complexa download --complexa --all
 
 # 2. Validate configuration
 complexa validate design configs/search_binder_local_pipeline.yaml
@@ -302,7 +309,7 @@ complexa design configs/search_binder_local_pipeline.yaml \
     ++generation.task_name=02_PDL1
 
 # 4. Check results
-complexa status configs/search_binder_local_pipeline.yaml
+complexa status
 ```
 
 Other pipeline types:
@@ -357,6 +364,10 @@ atom_array.res_name[ligand_mask] = "L:0"
 
 to_pdb_file(atom_array, "my_design_rf3_ready.pdb")
 ```
+
+The ligand and AME examples above also need their corresponding Complexa
+checkpoints (`--complexa-ligand` or `--complexa-ame`). `--all` downloads community
+weights only.
 
 ## CLI Reference
 

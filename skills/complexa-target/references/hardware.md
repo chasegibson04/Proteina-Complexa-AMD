@@ -1,17 +1,22 @@
 # Proteina-Complexa Hardware Reference
 
-Shared hardware reference for every `complexa-*` skill. Tables only — see each
-skill's `SKILL.md` "Hardware" section for the user-facing prose. Numbers marked
-`(empirical)` are not pulled from any doc and represent conservative defaults
-based on the configs in this repo.
+Resource guidance for the full workflows described by the `complexa-*` skills.
+The CUDA memory figures below are planning estimates, not measured minimums.
+They include different workloads from the minimal generation example and
+shouldn't be used to reject an AMD/CPU generation setup.
 
-## Per-pipeline GPU requirements
+This fork has run 100-residue ligand generation at batch size 8 on a 16 GB
+RX 6800 through DirectML under WSL2. CPU generation also passed release checks.
+That result doesn't establish memory requirements for full evaluation, larger
+targets, or AME. ROCm installation is provided but hasn't been tested on hardware.
 
-| Pipeline           | Config                                            | Min VRAM (GB) | Recommended VRAM (GB) | Supported SKUs            | Single-GPU only |
+## Full-workflow CUDA resource estimates
+
+| Pipeline           | Config                                            | Estimated VRAM (GB) | Recommended VRAM (GB) | Example CUDA GPUs            | Single-GPU only |
 |--------------------|---------------------------------------------------|--------------:|----------------------:|---------------------------|-----------------|
-| Protein Binder     | `search_binder_local_pipeline.yaml`               |  24 (empirical) |  40 (empirical)       | H100, A100-80, L40S       | Yes             |
-| Ligand Binder      | `search_ligand_binder_local_pipeline.yaml`        |  32 (empirical) |  48 (empirical)       | H100, A100-80, L40S       | Yes             |
-| AME (motif+ligand) | `search_ame_local_pipeline.yaml`                  |  32 (empirical) |  48 (empirical)       | H100, A100-80, L40S       | Yes             |
+| Protein Binder     | `search_binder_local_pipeline.yaml`               |  24 (estimate) |  40 (estimate)       | H100, A100-80, L40S       | Yes             |
+| Ligand Binder      | `search_ligand_binder_local_pipeline.yaml`        |  32 (estimate) |  48 (estimate)       | H100, A100-80, L40S       | Yes             |
+| AME (motif+ligand) | `search_ame_local_pipeline.yaml`                  |  32 (estimate) |  48 (estimate)       | H100, A100-80, L40S       | Yes             |
 
 Notes:
 - All three inference pipelines are single-GPU (the `complexa generate` stage
@@ -22,15 +27,17 @@ Notes:
 - Multi-GPU hosts run multiple pipelines / stages in parallel by bumping
   `gen_njobs` / `eval_njobs` — each job takes one GPU.
 
-## Per-evaluation-backend requirements
+## Evaluation resource estimates
 
-| Backend             | Min VRAM (GB) | Extra packages / env             | Wall-clock per sample      |
+| Backend             | Estimated VRAM (GB) | Extra packages / env             | Wall-clock per sample      |
 |---------------------|--------------:|----------------------------------|----------------------------|
-| ColabDesign / AF2   |            16 | JAX + ColabFold; `AF2_DIR`       | ~30–60 s (empirical)       |
-| RoseTTAFold3 (rf3)  |            24 | `RF3_EXEC_PATH`, `RF3_CKPT_PATH` | ~60–180 s (empirical)      |
-| ESMFold             |            16 | `fair-esm`, internet/cache OK    | ~5–15 s (empirical)        |
+| ColabDesign / AF2   |            16 | JAX + ColabFold; `AF2_DIR`       | ~30–60 s (estimate)       |
+| RoseTTAFold3 (rf3)  |            24 | `RF3_EXEC_PATH`, `RF3_CKPT_PATH` | ~60–180 s (estimate)      |
+| ESMFold             |            16 | `fair-esm`, internet/cache OK    | ~5–15 s (estimate)        |
 
-Selected via `++metric.binder_folding_method=colabdesign|rf3_latest|esmfold`.
+AF2 and RF3 are selected through `metric.binder_folding_method` (for example,
+`colabdesign` or `rf3_latest`). ESMFold is a monomer backend, selected through
+`metric.monomer_folding_models=[esmfold]`; it is not a binder folding option.
 
 ## Search settings that affect resource use
 
@@ -57,16 +64,17 @@ Defaults pulled from `configs/search_*_local_pipeline.yaml`:
 
 | Pipeline           | `ncpus_` | `gen_njobs` | `eval_njobs` | RAM (rec.) | Output disk / 100 designs |
 |--------------------|---------:|------------:|-------------:|-----------:|--------------------------:|
-| Protein Binder     |       24 |           1 |            1 |  32 GB (empirical) | ~10–20 GB (empirical) |
-| Ligand Binder      |       24 |           1 |            1 |  32 GB (empirical) | ~15–30 GB (empirical) |
-| AME                |       24 |           1 |            1 |  32 GB (empirical) | ~20–50 GB (empirical) |
+| Protein Binder     |       24 |           1 |            1 |  32 GB (estimate) | ~10–20 GB (estimate) |
+| Ligand Binder      |       24 |           1 |            1 |  32 GB (estimate) | ~15–30 GB (estimate) |
+| AME                |       24 |           1 |            1 |  32 GB (estimate) | ~20–50 GB (estimate) |
 
-`keep_folding_outputs=true` (eval default) roughly doubles the output disk
-footprint — set to `false` if disk is tight.
+`keep_folding_outputs` defaults vary by pipeline. Keeping refolded structures
+uses additional disk; set `++metric.keep_folding_outputs=false` when those files
+aren't needed. Output size depends on the number of samples and redesigned sequences.
 
 ## When you hit OOM
 
-Try these in order — cheapest mitigations first:
+Check the stage that ran out of memory, then adjust its settings:
 
 - Reduce `++generation.dataloader.batch_size` (often the biggest VRAM lever).
 - Reduce `++gen_njobs` (frees one inference process worth of memory).
@@ -76,9 +84,9 @@ Try these in order — cheapest mitigations first:
   `++generation.search.beam_search.n_branch`.
 - Set `++metric.keep_folding_outputs=false` to free fold-stage RAM/disk
   pressure (helps when an OOM lands during evaluation).
-- Switch fold backend: `++metric.binder_folding_method=esmfold` is the
-  cheapest; `rf3_latest` is the heaviest.
-- For AME: confirm `USE_V2_COMPLEXA_ARCH=True` matches the AME checkpoint —
-  loading the wrong arch wastes ~10–20% VRAM (empirical).
+- Check that the folding backend supports the target type before switching it.
+  AF2 and ESMFold do not replace ligand-aware refolding for ligand targets.
+- For AME, use `USE_V2_COMPLEXA_ARCH=True` as set by its config. Protein and
+  ligand checkpoints need `False`; a mismatch can silently corrupt generation.
 - Multi-GPU host: set `CUDA_VISIBLE_DEVICES=<idx>` to pin the run to a single
   card and avoid PyTorch placing tensors on a busy peer GPU.

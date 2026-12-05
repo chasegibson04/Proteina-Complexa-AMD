@@ -1,6 +1,8 @@
 # Training Guide
 
-> **Note:** This guide is under active development and will be expanded as training workflows are finalized.
+> These are upstream training instructions. Training on AMD GPUs or CPU has
+> not been validated in this fork; its backend tests and recorded generation
+> results cover inference. Some examples below describe the upstream cluster setup.
 
 This guide covers training Proteina-Complexa models for protein binder design.
 

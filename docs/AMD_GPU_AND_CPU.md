@@ -1,348 +1,242 @@
-# Running Proteina-Complexa on AMD GPUs and on CPU
+# AMD GPU and CPU guide
 
-Upstream, Proteina-Complexa requires an NVIDIA CUDA GPU. It hard-asserts
-`torch.cuda.is_available()`, calls `.cuda()` directly, hard-codes
-`Trainer(accelerator="gpu")`, defaults to `bf16-mixed` precision, and depends on
-`torch_scatter`, a compiled extension published only as CUDA/CPU wheels.
+This fork adds non-CUDA inference to Proteina-Complexa. The tested setup is an
+RX 6800 (16 GB) under WSL2 using DirectML, with CPU runs for comparison.
+The [README](../README.md) has the install and first-run commands.
 
-This document describes the multi-backend support added on top of that, how to
-choose a backend, and the backend-specific limits that are worth knowing before
-you commit to a long design run.
+## Backend support
 
-## Supported backends
-
-| Backend | Hardware | Status |
+| Backend | Setup | Validation in this fork |
 |---|---|---|
-| `cuda` | NVIDIA | Unchanged from upstream; still preferred when present. |
-| `rocm` | AMD GPUs on ROCm-supported Linux (gfx90a, gfx942, gfx1100/1101/1102, gfx1200/1201, and gfx1030 on bare-metal Linux) | Supported. PyTorch's ROCm build presents as `torch.cuda`, so the CUDA path is reused. |
-| `directml` | AMD / Intel / Qualcomm GPUs on Windows and WSL2 | Supported; output verified against CPU. Use `batch_size >= 8` — see [Measured throughput](#measured-throughput). The only route to a consumer AMD GPU under Windows. |
-| `mps` | Apple silicon | Selected automatically; lightly tested. |
-| `cpu` | Anything | Always available. Verified correct — see [Validation](#validation). |
+| DirectML | Windows + WSL2, PyTorch 2.4.1 | RX 6800; ligand generation and backend tests |
+| CPU | Linux or WSL2, PyTorch 2.7.0 from the installer | Ligand generation; backend tests on 2.4.1 and 2.7.0 |
+| ROCm | Native Linux, PyTorch 2.7.0 with ROCm 6.3 | Installer option only; not tested on hardware |
+| CUDA | Upstream NVIDIA setup, PyTorch 2.7.0 with CUDA 12.6 | Not retested for this fork |
+| MPS | Automatic device detection on Apple silicon | No validated install or end-to-end results |
 
-Selection order is `cuda/rocm -> directml -> mps -> cpu`.
-
-## Installing
-
-The upstream installer takes a `--backend` flag. It installs the right PyTorch
-build and skips the CUDA-only `torch-scatter` wheel where it is not needed:
+Automatic selection checks CUDA/ROCm, then MPS, then DirectML, then CPU.
+ROCm uses PyTorch's `torch.cuda` interface. Set `COMPLEXA_DEVICE` to select a
+backend explicitly:
 
 ```bash
-./env/build_uv_env.sh --minimal --backend directml   # AMD/Intel GPU, Windows + WSL2
-./env/build_uv_env.sh --minimal --backend cpu        # no GPU
-./env/build_uv_env.sh --minimal --backend rocm       # AMD GPU on native Linux
-source .venv/bin/activate
-python env/smoke_test.py --minimal --backend directml
-```
-
-Drop `--minimal` to also get the AlphaFold2/JAX stack, tmol and RF3. On
-non-CUDA backends JAX is installed as the CPU build, because there is no JAX
-for DirectML and no ROCm JAX for most consumer cards.
-
-For DirectML, run this inside WSL2 (Ubuntu 22.04 or 24.04) with a current AMD
-or Intel Windows driver. Nothing has to be installed in WSL for the GPU itself:
-`/dev/dxg` is provided by Windows. `torch-directml` only exists for
-`torch==2.4.1`, so that backend is pinned there.
-
-The ROCm path uses PyTorch's `rocm6.3` wheels and the same code path as CUDA.
-It has not been run on ROCm hardware by this fork, so treat it as best-effort.
-
-## Validation
-
-Shipped `39_7V11_LIGAND` target, shipped 400 sampling steps, single-pass
-search, released ligand checkpoint. Geometry checked with
-`script_utils/gpu_time/validate_backend_outputs.py`:
-
-| Backend | mean CA–CA (ideal 3.80 Å) | backbone bonds out of tolerance | clashes |
-|---|---|---|---|
-| CPU | 3.807 / 3.798 / 3.796 Å | 0 of 299, all three | 0 |
-| DirectML | 3.807 / 3.798 / 3.797 Å | 0 of 299, all three | 0 |
-
-The two backends agree sample for sample. A further eight DirectML samples at
-batch size 8 all passed (3.785–3.803 Å).
-
-Getting there required finding a defect that is worth knowing about if you port
-anything else to DirectML: **in-place writes through a view made by mixed
-integer+slice indexing are silently dropped**. The model builds its coordinate
-tensor with `x_t_coord[:, :, 1, :] = bb_ca`, so every pairwise-distance feature
-saw an all-zero structure. The run still completed and still wrote
-plausible-looking PDBs — the global fold was right, because the flow integrates
-the CA trace directly — but local geometry was wrong (CA–CA 4.86–5.55 Å, ~63%
-of backbone bonds out of tolerance). See the caveats below.
-
-## Measured throughput
-
-AMD Radeon RX 6800 (16 GB, gfx1030) under WSL2 against an Intel Xeon Gold
-5218R using 32 threads. 100-residue ligand binder, 400 steps, fp32, generation
-time per sample:
-
-| Batch size | CPU | DirectML | DirectML vs CPU |
-|---|---|---|---|
-| 1 | 244 s | 477 s | 0.51x (slower) |
-| 3 | — | 257 s | — |
-| 8 | 189 s | 134 s | **1.41x faster** |
-
-**Use `batch_size >= 8` on DirectML.** It has no graph capture, so per-operation
-dispatch cost dominates small batches — at batch size 1 the GPU is half the
-speed of the CPU, and only batching makes it worthwhile. Set it with:
-
-```bash
-complexa generate ... ++generation.dataloader.batch_size=8                       ++generation.search.max_batch_size=8
-```
-
-On isolated pair-bias attention blocks DirectML is 2–5x faster than the CPU
-(see `benchmark_backends.py`), so the end-to-end figure is dispatch-bound
-rather than compute-bound. This is still well short of the hardware's
-potential — the RX 6800 is roughly 16 TFLOP/s fp32 against roughly 1.3 for the
-Xeon — but DirectML is a compatibility layer, not a tuned compute stack. If you
-have a ROCm-supported GPU, use ROCm.
-
-### Keep checkpoints off `/mnt`
-
-Reading the 4 GB autoencoder checkpoint from a Windows drive through WSL's
-drvfs mount ran at **8 MB/s (498 s)**; the same file from the WSL ext4
-filesystem reads at **514 MB/s (7.6 s)**. Model loading dominated total runtime
-until the checkpoints were moved. Copy them into the WSL filesystem and point
-the config there:
-
-```bash
-cp -r /mnt/<drive>/.../ckpts /opt/complexa-ckpts
-complexa generate ... ++ckpt_path=/opt/complexa-ckpts     ++autoencoder_ckpt_path=/opt/complexa-ckpts/complexa_ligand_ae.ckpt
-```
-
-## Choosing a backend
-
-Detection is automatic. To pin one:
-
-```bash
-export COMPLEXA_DEVICE=cpu        # or cuda, rocm, directml, mps, cuda:1
-```
-
-Asking for a backend that is not present raises an error rather than quietly
-falling back, so a benchmark can never silently run on the CPU.
-
-To check what you have:
-
-```bash
+export COMPLEXA_DEVICE=directml
 python -c "from proteinfoundation.utils.device_utils import log_device_banner; log_device_banner()"
 ```
 
-To measure what it is worth:
+Other values are `cpu`, `rocm`, `cuda`, `mps`, and indexed CUDA devices such
+as `cuda:1`. An unavailable explicit backend raises an error. DirectML's
+operation-level CPU fallbacks still apply when DirectML is selected.
 
-```bash
-python -m script_utils.gpu_time.benchmark_backends --lengths 128 256 384
-```
+## Installation and paths
 
-## Why DirectML on an RX 6800, and not ROCm
+Use the [README setup instructions](../README.md#install), including editing
+`.env`, running both init steps, and downloading the correct model weights.
+For DirectML, run the installer inside WSL2 with a current Windows GPU driver.
+Microsoft's [WSL guide](https://learn.microsoft.com/en-us/windows/ai/directml/pytorch-wsl)
+covers the host requirements. Don't install a Linux display driver inside WSL.
 
-If you have an RDNA2 card (RX 6800/6800 XT/6900 XT, gfx1030) on Windows, ROCm
-is not an option and DirectML is. This is a driver limitation, not a
-configuration mistake, and it is worth stating precisely because the failure
-mode is silent.
+The installer accepts `--backend directml|cpu|rocm|cuda`, with CUDA as the
+default. `--minimal` skips JAX/AF2, tmol, Foundry/RF3, and Modin/Ray. To use
+that install with the ligand config, select `single-pass` and set
+`generation.reward_model=null`; the default config constructs an RF3 reward.
 
-ROCm *does* support gfx1030 on bare-metal Linux. Under WSL2 it does not. AMD's
-WSL compatibility matrix lists only RDNA3 (RX 7700/7800/7900, PRO W7000) and
-RDNA4 (RX 9000) cards. The measured consequence on this hardware:
+For non-CUDA full installs, the script selects CPU JAX. Full reward and
+evaluation pipelines need their own weights and, for some metrics, external
+binaries. They haven't all been validated on these backends.
 
-- `/dev/dxg` exists and `libdxcore.so` is present, so WSL GPU passthrough itself
-  is working.
-- Installing `hsa-runtime-rocr4wsl-amdgpu` (AMD's WSL ROCr runtime) succeeds, and
-  `rocminfo` reports `WSL environment detected`.
-- `rocminfo` then enumerates **one agent: the CPU**. The Windows driver exposes
-  no GPU agent to the WSL ROCm stack.
-- `rocm-smi` reports `Driver not initialized (amdgpu not found in modules)`,
-  which is expected under WSL and not itself the problem.
-
-A detail worth recording if you try this yourself: the
-`hsa-runtime-rocr4wsl-amdgpu` package is published for Ubuntu 24.04 in ROCm
-6.3.4, 6.4, 6.4.1, 6.4.2 and 6.4.4, but **not** in 6.4.3. Picking 6.4.3 produces
-a confusing "Unable to locate package" error that looks like a distro problem.
-
-DirectML reaches the same card through Direct3D 12 instead, and works.
-
-## DirectML caveats
-
-These were found by testing each operation on an RX 6800; they are not
-documented upstream. All are handled by `proteinfoundation.utils.device_utils`,
-but they shape what is fast and what is possible.
-
-### In-place writes through a sliced view are silently dropped
-
-The worst defect found, and the one that produced wrong structures while every
-individual operation still looked correct:
-
-```python
-t = torch.zeros(2, 4, 6, 3, device=dml)
-t[:, :, 1, :] = src
-t.abs().max()      # 0.0 -- the write vanished, nothing raised
-```
-
-`__getitem__` with an integer index followed by further slicing returns a
-**copy** rather than a view there, so the write lands on a temporary and is
-discarded. `select()` and `narrow()` do return real views whose in-place ops
-work, so `_install_directml_compat()` rewrites `__setitem__` in terms of them,
-and routes advanced indexing (`t[i, j] = v`) through `index_put_`. Anything
-more exotic falls back to the CPU; `directml_fallback_stats()` reports how
-often that happened, so a hot one can be found by measurement.
-
-If you write DirectML code yourself, assume a slice is not a view.
-
-### bfloat16 aborts the process
-
-A bf16 tensor on a DirectML device calls `abort()` in native code:
-
-```
-[F] dml_util.cc:118] Invalid or unsupported data type BFloat16.
-```
-
-This is not a Python exception and cannot be caught with `try`/`except`. Since
-the upstream default precision is `bf16-mixed`, `resolve_precision()` rewrites
-it to `32-true` on DirectML and `supports_bfloat16()` returns `False`. Use fp32
-or fp16.
-
-### `float * bool` silently corrupts data
-
-This is the most dangerous defect found, and the one most worth knowing about
-if you are porting any other model to DirectML.
-
-```python
-x = torch.randn(2, 4, 3, device=dml)
-m = torch.ones(2, 4, 1, dtype=torch.bool, device=dml)
-(x * m).dtype      # torch.bool  -- on CPU and CUDA this is torch.float32
-```
-
-The result is a **bool tensor and the values are gone**. Every other backend
-promotes to float. `x * mask[..., None]` is the standard masking idiom in this
-codebase and appears in roughly forty places across the flow matcher and the
-feature factories, so on DirectML the model was destroying its own coordinates
-at the first mask.
-
-It is dangerous because it is silent: bool is a legal dtype, so nothing raises
-at the point of corruption. The only reason it surfaced at all is that a later
-subtraction refuses bool operands. Had the next operation been another
-multiply, the run would have completed and produced confident nonsense.
-
-Rather than patch forty call sites — where the first one missed would leave
-silent corruption behind — `device_utils` repairs multiplication itself when
-the DirectML backend is selected, via `_install_directml_compat()`. That fixes
-every site at once, including the vendored openfold and colabdesign code.
-Scalars are untouched, and `bool * bool` stays bool so pair masks still work.
-The patch is installed automatically by `get_backend()`, so no code path can
-reach a DirectML tensor without it.
-
-### `torch.cdist` returns the wrong shape
-
-Also silent. `torch.cdist(a, b)` on `[2, 7, 3]` and `[2, 5, 3]` returns
-`[2, 1, 7, 1]` instead of `[2, 7, 5]`, with no error, so the result broadcasts
-into plausible nonsense wherever pairwise distances feed the pair
-representation. `_install_directml_compat()` replaces it with an equivalent
-built from ops that are correct on this backend.
-
-### Operations that crash or return the wrong thing
-
-Each of these is patched in place when the DirectML backend is selected, so
-third-party code that calls `torch` directly (RF3, LigandMPNN, the vendored
-openfold) is covered as well as this repo. Every patch has a test comparing it
-with the CPU result.
-
-| Operation | What DirectML does | What the patch does |
-|---|---|---|
-| `torch.eye(n, device=...)` | Returns an **empty** tensor; the next op dies with `std::system_error` | Builds on the CPU and copies across |
-| `F.one_hot` | Segfaults | Compares against `arange` on the device |
-| `Tensor.scatter_add_` | Aborts for every shape tested | Not patched globally; this repo calls `scatter_utils`, which uses `index_add_` |
-| `Tensor.scatter_` | Segfaults | Masked `where` on the device; CPU for unusual shapes |
-| `torch.cross` | Segfaults | Written out as three multiply-subtracts |
-| `F.layer_norm` | Segfaults on rank >= 5, or when normalising over more than one dim | Folds leading dims, or computes mean/var directly |
-| `torch.isnan` | Aborts for every dtype except float32 | Integers return all-False, other floats go via the CPU |
-| `torch.einsum` | Aborts on some patterns (e.g. `bsli,bsmj->blmij`) | Rewritten as a `bmm`; CPU if it cannot be |
-| `torch.unique` | Returns an **empty** tensor for int16 | Runs on the CPU |
-| `torch.linalg.svd`, `det`, `inv`, `eigh`, `solve`, ... | Segfault or `E_INVALIDARG` | Run on the CPU (the matrices are 3x3) |
-| `.to(torch.bfloat16)` | Aborts | Served as float32 |
-| `torch.load(map_location=dml)` | `TypeError` inside torch's deserialiser | `torch_directml.device()` accepts a `torch.device` |
-
-The `torch.eye` and `unique` defects are the nastiest: both are silent at the
-point of failure, and `eye` sat directly in the Kabsch alignment path
-(`utils/align_utils.py`), which runs on every generated structure.
-
-### Mixed-dtype `torch.where` segfaults
-
-`torch.where(int64_tensor == 0, torch.tensor(1.0), int64_tensor)` — guarding a
-divide by replacing zero counts — segfaults on DirectML because the operands
-have different dtypes. `align_utils.mean_w_mask` now uses `clamp(min=1)`, which
-says the same thing without the mixed-dtype branch.
-
-### `torch.inference_mode` is unsafe
-
-Operating on a view of a batch tensor inside `torch.inference_mode()` raises
-`RuntimeError: Cannot set version_counter for inference tensor` on DirectML,
-which kills sampling in the flow matcher. `device_utils.inference_context()`
-returns `torch.inference_mode()` on backends that support it and
-`torch.no_grad()` on DirectML.
-
-### Autocast
-
-`torch.autocast(device_type="privateuseone")` fails on `aten::normal_`. Use
-explicit `.half()` modules instead, or stay in fp32. `autocast_dtype()` never
-returns bf16 on a backend that cannot survive it.
-
-### Operation coverage
-
-Most of the model's hot path runs natively: `matmul`, `bmm`,
-`scaled_dot_product_attention` (including with an additive bias), `softmax`,
-`gelu`, `silu`, `embedding`, `gather`, `index_select`, `topk`, `sort`,
-`cumsum`, `triu`, fp16 matmul, float64 and backward passes.
-
-Operations DirectML does not implement print a warning and fall back to the
-CPU on their own, so a gap costs speed, not correctness. The ones in the table
-above are different: they crash the process or return a wrong answer instead
-of falling back, which is why they are intercepted.
-
-## CPU-only operation
-
-Everything runs on the CPU with `COMPLEXA_DEVICE=cpu`. Expect generation to be
-slow but correct; precision is forced to fp32 because CPU bf16 is far slower.
-
-Some pipeline stages are CPU-bound regardless of backend:
-
-- **AlphaFold2 / ColabDesign** uses JAX. There is no ROCm JAX build for gfx1030
-  and no DirectML JAX at all, so AF2 refolding and the AF2 reward run on the CPU
-  on AMD hardware.
-- **Amber relaxation** (`metric_utils.relax_protein`) only has a CUDA platform in
-  OpenFold's OpenMM wrapper, so non-CUDA backends relax on the CPU.
-- **tmol** force-field rewards ship CUDA kernels.
-- **RoseTTAFold3** (`rc-foundry`) runs on the CPU. Its startup logs an error
-  about `libcuda.so.1` from `cuequivariance` and another about the missing GPU;
-  both are harmless fallbacks. Some rc-foundry releases were written against
-  atomworks 2.x; if it fails on import with an atomworks error, install
-  `"atomworks<3"` in that environment.
-
-## Dependency notes
-
-`torch_scatter` is no longer required. It was used only for `scatter_mean`,
-which `proteinfoundation.utils.scatter_utils` now implements with `index_add_`.
-This removes a compiled extension that had no ROCm or DirectML wheels.
-
-For DirectML specifically, `torch-directml` pins `torch==2.4.1`. Several
-dependencies will happily upgrade torch and silently break GPU support; after
-installing anything large, confirm with:
+The installer pins DirectML to `torch==2.4.1+cpu` plus `torch-directml`.
+If another package changes torch, check the environment before running:
 
 ```bash
 python -c "import torch, torch_directml; print(torch.__version__, torch_directml.device_count())"
 ```
 
-## Line endings
+Keep the clone and checkpoints on WSL's Linux filesystem. In a measured read
+of the 4 GB autoencoder, the Windows-mounted filesystem delivered 8 MB/s
+(498 s), compared with 514 MB/s (7.6 s) on WSL ext4. These are file-read
+measurements, separate from generation time.
 
-`.gitattributes` now forces LF for `*.sh` and other text files. Without it, a
-clone on Windows produces CRLF shell scripts that fail under bash, WSL and
-Docker with `$'\r': command not found` — including `env/download_startup.sh`,
-which means model weights cannot be downloaded at all.
-
-## Testing
+The local ligand pipeline uses `./ckpts` directly. If the checkpoint directory
+is elsewhere, pass both paths:
 
 ```bash
-pytest tests/test_device_backends.py                        # active backend
-COMPLEXA_DEVICE=cpu pytest tests/test_device_backends.py    # CPU
+# Add these overrides to the generation command in the README:
+++ckpt_path=/path/to/ckpts \
+++autoencoder_ckpt_path=/path/to/ckpts/complexa_ligand_ae.ckpt
 ```
 
-A DirectML abort takes down the whole pytest process, so when debugging a
-suspected backend crash, run tests one at a time rather than trusting a single
-session's first failure.
+## Validation results
+
+The recorded CPU/DirectML comparison used the released ligand checkpoint,
+`39_7V11_LIGAND`, 100-residue binders, single-pass sampling, and 400 steps.
+Each slash-separated value is one sample.
+
+| Backend | Mean CA–CA (Å; expected about 3.80) | Backbone bonds outside ±0.25 Å | CA clashes |
+|---|---|---|---|
+| CPU | 3.807 / 3.798 / 3.796 | 0 of 299 per sample | 0 |
+| DirectML | 3.807 / 3.798 / 3.797 | 0 of 299 per sample | 0 |
+
+A further recorded DirectML batch of eight passed the geometry checks, with
+mean CA spacing of 3.785–3.803 Å. Fresh-clone release checks also passed on
+DirectML (eight samples) and CPU (two samples). The release record reports
+130 backend tests passing on DirectML with torch 2.4.1 and CPU with torch
+2.4.1 and 2.7.0.
+
+These results check backend operations and basic backbone geometry on the
+tested target. They don't establish identical coordinates, binding affinity,
+or performance across all pipelines and targets.
+
+Run the geometry checker on new outputs:
+
+```bash
+python -m script_utils.gpu_time.validate_backend_outputs /path/to/run
+```
+
+It checks N–CA, CA–C, and peptide C–N bond lengths, mean CA spacing, radius of
+gyration, and non-adjacent CA clashes under 3 Å. It prefers `*_binder.pdb`
+files; if none exist, it reads every PDB in the directory. For full-complex
+outputs, provide a separate directory of binder chains to avoid counting
+chain boundaries as peptide bonds. A successful exit allows up to 10% of
+backbone bonds outside tolerance; inspect the reported counts as well.
+Check that it actually found PDB files: an empty directory also exits successfully.
+
+The released protein and ligand checkpoints need
+`USE_V2_COMPLEXA_ARCH=False`. AME uses `True`, set in its pipeline config.
+Checkpoint loading uses `strict=False`, so the wrong architecture can load
+without an error and produce collapsed structures.
+
+## Measured throughput
+
+RX 6800 (16 GB) under WSL2, compared with a Xeon Gold 5218R using 32 CPU
+threads. These are generation seconds per sample for a 100-residue ligand
+binder at 400 steps in fp32.
+
+| Batch size | CPU | DirectML |
+|---|---|---|
+| 1 | 244 s | 477 s |
+| 3 | — | 257 s |
+| 8 | 189 s | 134 s |
+
+Batch size 8 was about 1.41 times faster on DirectML than CPU in this test.
+At batch size 1, DirectML was slower. Small batches spend much of their time
+on operation dispatch. Eight samples per batch is a reasonable starting point
+on this card; memory requirements increase with structure size.
+
+Set both the number of samples and the batch size for a batch of eight:
+
+```bash
+# Add these overrides to the README generation command:
+++generation.dataloader.dataset.nres.nsamples=8 \
+++generation.dataloader.batch_size=8
+```
+
+`generation.search.max_batch_size` inherits `dataloader.batch_size` in the
+ligand config. Setting batch size alone leaves the default sample count at two.
+The [benchmark script](../script_utils/gpu_time/benchmark_backends.py) measures
+individual model blocks; those results aren't end-to-end generation timings.
+
+## RX 6800 under WSL2
+
+ROCm did not expose the RX 6800 to the tested WSL environment. `/dev/dxg`
+and `libdxcore.so` were present, but `rocminfo` listed only a CPU agent after
+installing AMD's WSL ROCr runtime. DirectML reached the GPU through Direct3D 12.
+
+That observation applies to this machine and driver setup. This fork doesn't
+establish ROCm compatibility for other cards, drivers, or native Linux systems.
+The `--backend rocm` option selects PyTorch's ROCm 6.3 wheels; check the
+[PyTorch version instructions](https://pytorch.org/get-started/previous-versions/)
+and your GPU's compatibility before using it.
+
+## DirectML workarounds
+
+The issues below were observed with torch-directml / PyTorch 2.4.1 on the
+RX 6800. They describe this tested stack, rather than every DirectML version
+or device. The patches are installed by `get_backend()` in
+[`device_utils.py`](../src/proteinfoundation/utils/device_utils.py).
+
+### Incorrect results without an exception
+
+| Operation | Observed behavior | Workaround |
+|---|---|---|
+| Float tensor multiplied by a bool mask | Returns bool and loses the float values | Promote operand dtypes before multiplication; bool × bool stays bool |
+| Assignment such as `t[:, :, 1, :] = x` | Write is dropped | Use `select`/`narrow` views for basic indexing, `index_put_` for advanced indexing, or CPU fallback |
+| `torch.cdist` | Wrong shape for the tested batched inputs | Compute distances using supported tensor operations |
+| `torch.eye` | Empty tensor | Construct on CPU and copy to the device |
+| `torch.unique` on int16 | Empty tensor | Run on CPU |
+
+The sliced-assignment issue affected the coordinate tensor used for pairwise
+distance features. Before the fix, generation completed but the resulting
+backbones had mean CA spacing of 4.86–5.55 Å and about 63% of backbone bonds
+outside tolerance. This is why the release checks include output geometry
+as well as operation tests.
+
+### Crashes and unsupported operations
+
+| Operation | Observed issue | Workaround |
+|---|---|---|
+| bfloat16 | Native abort | Use fp32; requested bf16 precision is rewritten to `32-true` |
+| `F.one_hot` | Segfault | Compare indices against `arange` on the device |
+| `Tensor.scatter_add_` | Native abort | Repo uses `scatter_utils` with `index_add_`; no global patch |
+| `Tensor.scatter_` | Segfault | Masked `where`; CPU fallback for unsupported cases |
+| `torch.cross` | Segfault | Explicit multiply/subtract components |
+| `F.layer_norm` | Segfault for rank ≥5 or multiple normalized dimensions | Reshape or calculate mean/variance directly |
+| `torch.isnan` outside float32 | Native abort | All-False for integers; CPU for other floating types |
+| Some `torch.einsum` patterns | Native abort | Rewrite supported patterns as `bmm`; otherwise CPU |
+| `torch.linalg` decompositions | Segfault or `E_INVALIDARG` | CPU fallback |
+| `torch.load(map_location=dml)` | Device-constructor `TypeError` | Wrap `torch_directml.device()` to accept a `torch.device` |
+
+The linalg fallback handles small matrices used in alignment, but it applies
+to other matrix sizes too. CPU transfers can affect performance.
+
+Mixed-dtype `torch.where` also segfaulted in the alignment code.
+`align_utils.mean_w_mask` now uses `clamp(min=1)` to avoid that branch.
+
+`torch.inference_mode()` raised
+`RuntimeError: Cannot set version_counter for inference tensor` on batch views.
+`inference_context()` uses `torch.no_grad()` on DirectML. Autocast also failed
+on `aten::normal_`; the tested inference path uses fp32.
+
+These patches cover the operations exercised by the tests and generation runs.
+Other unsupported operations may warn and fall back to CPU, raise an error,
+or need another workaround. To inspect the compatibility layer's counted
+fallbacks:
+
+```python
+from proteinfoundation.utils.device_utils import directml_fallback_stats
+print(directml_fallback_stats())
+```
+
+## Rewards and evaluation
+
+- AF2/ColabDesign uses JAX. This installer's non-CUDA path selects CPU JAX.
+- Amber relaxation defaults to CPU for DirectML, MPS, and CPU. The wrapper
+  treats ROCm as a CUDA device, so its OpenMM path still needs hardware validation.
+- tmol has compiled extensions and may need additional build dependencies.
+  Its installation and reward path aren't guaranteed by a successful minimal install.
+- RF3 was exercised on CPU in the local setup. That doesn't establish complete
+  DirectML or ROCm support for RF3 and its dependencies.
+- Foldseek, MMseqs2, DSSP, and `sc` aren't installed by the public environment
+  builder. Check the paths in `.env` before enabling metrics that need them.
+
+`COMPLEXA_DEVICE` controls this fork's PyTorch device selection. It doesn't
+configure JAX or guarantee that every external tool follows that selection.
+Training on non-CUDA devices hasn't been validated.
+
+## Tests and source
+
+```bash
+# With pytest installed in the active environment:
+COMPLEXA_DEVICE=cpu pytest tests/test_device_backends.py
+COMPLEXA_DEVICE=directml pytest tests/test_device_backends.py
+```
+
+Native DirectML aborts terminate pytest too. When investigating a crashing
+operation, run the relevant test separately.
+
+- [Device selection and compatibility patches](../src/proteinfoundation/utils/device_utils.py)
+- [Lightning integration](../src/proteinfoundation/utils/lightning_backends.py)
+- [Scatter replacement](../src/proteinfoundation/utils/scatter_utils.py)
+- [Backend tests](../tests/test_device_backends.py)
+- [Benchmarks and geometry validator](../script_utils/gpu_time/)
+
+The repo's `.gitattributes` keeps shell scripts in LF format for WSL and Linux.

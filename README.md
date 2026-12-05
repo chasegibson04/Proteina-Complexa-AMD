@@ -1,104 +1,100 @@
 # Proteina-Complexa for AMD GPUs and CPU
 
-This is a fork of NVIDIA's [Proteina-Complexa](https://github.com/NVIDIA-BioNeMo/Proteina-Complexa),
-the flow-matching model for designing protein binders against protein and
-small-molecule targets. Upstream needs an NVIDIA GPU. This fork runs the
-same code and the same released weights on:
+I added AMD GPU and CPU support to NVIDIA's
+[Proteina-Complexa](https://github.com/NVIDIA-BioNeMo/Proteina-Complexa)
+to run it on my RX 6800. This fork uses NVIDIA's released models to design
+protein binders for protein and small-molecule targets.
 
-- **AMD Radeon cards on Windows**, through DirectML under WSL2. This is the
-  only working route for RDNA2 cards like the RX 6800 on Windows, because
-  ROCm under WSL doesn't see them.
-- **AMD cards on Linux** through ROCm.
-- **Any machine with no GPU** at all.
+DirectML under WSL2 and CPU inference have been tested end to end with the
+ligand model. The installer also has a ROCm option, but I haven't tested it
+on ROCm hardware. CUDA remains the default install option.
 
-NVIDIA behaviour is unchanged. If CUDA is available it's still picked first.
+| Backend | Status in this fork |
+|---|---|
+| DirectML | Tested on an RX 6800 (16 GB) under Windows + WSL2, with PyTorch 2.4.1 |
+| CPU | Tested with PyTorch 2.4.1 and 2.7.0 |
+| ROCm | Installer provided for native Linux; not tested on hardware |
+| CUDA | Upstream path; not retested here |
+| MPS | Device detection exists; no validated setup or end-to-end results here |
 
-For the method itself (what the model does, the benchmarks, the wet-lab
-results), see the [upstream README](docs/UPSTREAM_README.md), the
-[paper](https://arxiv.org/abs/2603.27950) and the
-[project page](https://research.nvidia.com/labs/genair/proteina-complexa/).
-
-## Does it give the same answers?
-
-Yes. I checked that rather than assuming it. DirectML has several bugs that
-return wrong numbers without raising an error (details below), and the first
-working build turned out to be one of them: it finished, wrote sensible-looking
-PDB files, and had the wrong local geometry.
-
-These are the final numbers for the shipped `39_7V11_LIGAND` target, run with
-the released ligand checkpoint and 400 sampling steps:
-
-| Backend | Mean CA–CA (ideal 3.80 Å) | Backbone bonds out of tolerance | Clashes |
-|---|---|---|---|
-| CPU | 3.807 / 3.798 / 3.796 Å | 0 of 299 | 0 |
-| DirectML (RX 6800) | 3.807 / 3.798 / 3.797 Å | 0 of 299 | 0 |
-
-The two backends agree sample for sample. There's also a test suite (about 130
-tests) that runs each patched operation on the device and compares it with the
-CPU result.
-
-## Speed
-
-These are seconds per sample for a 100-residue ligand binder at 400 steps,
-comparing an RX 6800 under WSL2 with a 32-thread Xeon Gold 5218R:
-
-| Batch size | CPU | DirectML |
-|---|---|---|
-| 1 | 244 s | 477 s |
-| 8 | 189 s | **134 s** |
-
-At batch size 1, DirectML is slower than the CPU because it spends its time
-launching small operations. Use a batch size of 8 or more on DirectML. On
-native Linux with a supported card, use ROCm instead.
+For the model, papers, and NVIDIA's results, see the
+[upstream README](docs/UPSTREAM_README.md). The instructions below cover this fork.
 
 ## Install
 
-You need Python 3.12 and [uv](https://docs.astral.sh/uv/). The installer
-creates `.venv` in the repo.
+Run these commands in a Linux shell. For DirectML, use WSL2 with Ubuntu 22.04
+or 24.04 and an up-to-date Windows GPU driver. Microsoft's
+[DirectML setup guide](https://learn.microsoft.com/en-us/windows/ai/directml/pytorch-wsl)
+covers the Windows and WSL requirements. A separate Linux display driver isn't needed.
+
+Keep the repo and weights on WSL's Linux filesystem, such as under `~`.
+Loading the checkpoints from a Windows drive mounted under `/mnt` was much
+slower in testing.
 
 ```bash
 git clone https://github.com/chasegibson04/Proteina-Complexa-AMD.git
 cd Proteina-Complexa-AMD
 
-./env/build_uv_env.sh --minimal --backend directml   # AMD/Intel GPU, Windows + WSL2
-# or: --backend cpu    (no GPU)
-# or: --backend rocm   (AMD GPU, native Linux)
-# or: --backend cuda   (NVIDIA; this is the default)
-
+./env/build_uv_env.sh --minimal --backend directml
 source .venv/bin/activate
 python env/smoke_test.py --minimal --backend directml
 ```
 
-`--minimal` installs enough to generate designs. Leave it off to also install
-AlphaFold2 (through JAX), tmol and RoseTTAFold3 for the reward and evaluation
-steps. On non-NVIDIA machines those run on the CPU.
+Use `--backend cpu` in both commands for a CPU install. The other installer
+options are `rocm` and `cuda`; omitting `--backend` selects CUDA.
+The script uses [uv](https://docs.astral.sh/uv/), installs it if needed, and
+creates a Python 3.12 environment in `.venv`.
 
-For DirectML, run everything inside WSL2 (Ubuntu 22.04 or 24.04) with a recent
-Windows GPU driver. You don't need any GPU packages inside WSL, because Windows
-provides the device. `torch-directml` only exists for PyTorch 2.4.1, so the
-DirectML environment is pinned to that version.
+`--minimal` installs the dependencies for generation without folding rewards.
+For search with AF2/RF3 rewards or for refolding and evaluation, omit
+`--minimal` and download the corresponding model weights. The full installer
+uses CPU JAX on non-CUDA backends. It attempts to install tmol, but a tmol
+installation failure is only reported as a warning. Foldseek, MMseqs2, DSSP,
+and the `sc` binary are separate dependencies for the features that use them.
 
-## Set up and get the weights
+The DirectML environment is pinned to PyTorch 2.4.1. Avoid upgrading torch in
+that environment; the CPU, ROCm, and CUDA installer options use PyTorch 2.7.0.
 
-The model weights are NVIDIA's, released under the
-[NVIDIA Open Model License](licenses/license_weights.txt). This repo doesn't
-include or redistribute them. Download them from NVIDIA with the upstream tool:
+## Configure paths and download weights
+
+From the repo root, create the local configuration:
 
 ```bash
-complexa init          # writes .env; edit it if your paths differ
-complexa init uv       # writes env.sh from .env
-source env.sh          # needed in every new shell before complexa commands
-complexa download --all
+complexa init
 ```
 
-If you're on WSL, keep the checkpoints on the Linux filesystem (for example
-under `~` or `/opt`), not on a mounted Windows drive. Reading the 4 GB
-autoencoder through `/mnt/c` ran at 8 MB/s. From ext4 it ran at 514 MB/s.
+Edit `.env` before continuing. For the bundled ligand example, set:
 
-## Run it
+- `LOCAL_CODE_PATH` to the absolute Linux path of this clone.
+- `LOCAL_DATA_PATH` to this clone's `assets` directory, which contains `target_data`.
+- `LOCAL_CHECKPOINT_PATH` to this clone's `ckpts` directory.
+- `USE_V2_COMPLEXA_ARCH=False` for the released protein and ligand models.
 
-The commands are the same as upstream, and the backend is picked
-automatically. With a `--minimal` install, run the generation step on its own:
+The example pipeline reads its checkpoints from `./ckpts` directly. If you
+store them elsewhere, also override `ckpt_path` and `autoencoder_ckpt_path`
+in the generation command; changing `.env` alone won't change those YAML values.
+
+```bash
+complexa init uv
+source env.sh
+complexa download --complexa-ligand
+complexa download --status
+```
+
+`--complexa-ligand` downloads the ligand model and its autoencoder, which are
+the weights needed for the example below. Check that both
+`ckpts/complexa_ligand.ckpt` and `ckpts/complexa_ligand_ae.ckpt` are present.
+For other pipelines, use `--complexa` (protein) or `--complexa-ame` (AME).
+`--all` downloads community models such as AF2 and RF3; it does **not**
+download the Complexa models. `--everything` downloads both groups.
+
+In each new shell, activate `.venv` and run `source env.sh` before using
+`complexa`. Run the commands from the repo root.
+
+## Generate ligand binders
+
+This generates eight samples for the bundled `39_7V11_LIGAND` target, using
+single-pass sampling without the RF3 reward:
 
 ```bash
 complexa generate configs/search_ligand_binder_local_pipeline.yaml \
@@ -106,124 +102,126 @@ complexa generate configs/search_ligand_binder_local_pipeline.yaml \
     ++generation.task_name=39_7V11_LIGAND \
     ++generation.search.algorithm=single-pass \
     ++generation.reward_model=null \
+    ++generation.dataloader.dataset.nres.nsamples=8 \
     ++generation.dataloader.batch_size=8
 ```
 
-`reward_model=null` turns off the RF3 reward, which the minimal install
-doesn't include. The search algorithms other than `single-pass` need a
-reward, so use those with the full install.
+Both `single-pass` and `reward_model=null` are needed for this minimal-install
+example. The default ligand config uses best-of-N search and constructs an RF3
+reward model. A larger batch size alone doesn't increase the number of samples.
 
-Leave `USE_V2_COMPLEXA_ARCH` at `False` for the protein and ligand
-checkpoints. Only the AME pipeline uses `True`, and its config sets it for
-you. If it's wrong, the checkpoint still loads without an error, but every
-structure comes out collapsed. Running
-`python -m script_utils.gpu_time.validate_backend_outputs <output dir>` on
-your results catches this and other silent failures.
-
-`complexa design` runs generation, evaluation and analysis in one go.
-Evaluation refolds the designs with ESMFold, AlphaFold2 or RF3, so it needs
-the full install and those models' weights.
-
-To force a backend, set `COMPLEXA_DEVICE`:
+Results are written under
+`inference/search_ligand_binder_local_pipeline_39_7V11_LIGAND_ligand_test/`.
+Check the backbone geometry after generation:
 
 ```bash
-export COMPLEXA_DEVICE=cpu    # or directml, rocm, cuda, mps, cuda:1
+python -m script_utils.gpu_time.validate_backend_outputs \
+    inference/search_ligand_binder_local_pipeline_39_7V11_LIGAND_ligand_test
 ```
 
-If you ask for a backend that isn't there, you get an error. It never falls
-back to the CPU without telling you, so a benchmark can't quietly run on the
-wrong device. To see what was picked:
+The validator checks backbone bond lengths, CA spacing, compactness, and
+non-adjacent CA clashes. It doesn't establish binding affinity or replace
+refolding and evaluation. Use it on a directory containing only the binder
+PDBs if the run also contains full complexes; it prefers `*_binder.pdb` files
+when present.
+
+Keep `USE_V2_COMPLEXA_ARCH=False` for the protein and ligand checkpoints.
+The AME pipeline sets it to `True` through its config. A mismatched setting
+can load without an error and produce collapsed structures because checkpoint
+loading uses `strict=False`.
+
+`complexa design` runs the full generate → filter → evaluate → analyze
+pipeline. It needs the dependencies, weights, and external tools requested by
+that pipeline. See the [inference guide](docs/INFERENCE.md) for those workflows.
+
+## Select a device
+
+The code detects the backend automatically. To select one explicitly:
 
 ```bash
+export COMPLEXA_DEVICE=directml   # cpu, rocm, cuda, mps, or cuda:1
 python -c "from proteinfoundation.utils.device_utils import log_device_banner; log_device_banner()"
 ```
 
-## Backend support
+An explicit request for an unavailable backend raises an error. Individual
+DirectML operations may still run on the CPU through compatibility fallbacks.
 
-| Backend | Status |
-|---|---|
-| `cuda` (NVIDIA) | Upstream behaviour, unchanged |
-| `directml` (AMD/Intel on Windows + WSL2) | Tested on an RX 6800; output matches the CPU |
-| `cpu` | Tested; output matches the reference |
-| `rocm` (AMD on Linux) | Goes through PyTorch's CUDA path. The installer supports it, but I haven't run it on ROCm hardware |
-| `mps` (Apple silicon) | Gets selected automatically; barely tested |
+## Test results and speed
 
-## What changed from upstream
+The recorded comparison used the released ligand checkpoint, the bundled
+`39_7V11_LIGAND` target, 100-residue binders, and 400 sampling steps.
+Each slash-separated value below is one sample.
 
-The backend code is in `src/proteinfoundation/utils/`:
+| Backend | Mean CA–CA distance (Å; expected about 3.80) | Backbone bonds outside tolerance | CA clashes |
+|---|---|---|---|
+| CPU | 3.807 / 3.798 / 3.796 | 0 of 299 per sample | 0 |
+| DirectML, RX 6800 | 3.807 / 3.798 / 3.797 | 0 of 299 per sample | 0 |
 
-- **`device_utils.py`** chooses the backend. It also replaces the upstream
-  code that assumed CUDA: the hard `torch.cuda.is_available()` assert, direct
-  `.cuda()` calls and `bf16-mixed` precision, which DirectML can't run. On
-  DirectML it patches the torch operations that crash or return wrong results.
-- **`lightning_backends.py`** lets PyTorch Lightning drive a DirectML device.
-  Lightning's `accelerator="gpu"` setting only knows about CUDA.
-- **`scatter_utils.py`** is a plain-PyTorch replacement for `torch_scatter`.
-  `torch_scatter` is a compiled extension that only ships CUDA and CPU builds.
+These backbone measurements agree closely. They don't establish identical
+coordinates or equivalent results across every target. Release checks also
+included a fresh-clone install and generation on DirectML and CPU, plus
+130 backend tests on each tested environment.
 
-About twenty call sites across the model, metrics and rewards were updated to
-use these. Other changes:
+Generation time per sample, comparing an RX 6800 under WSL2 with a Xeon Gold
+5218R using 32 CPU threads:
 
-- `env/build_uv_env.sh` and `env/smoke_test.py` take a `--backend` option.
-- `.gitattributes` forces LF line endings. Without it, a Windows checkout breaks
-  every shell script under WSL, including the weight downloader.
-- The tests are in `tests/test_device_backends.py`. There are also a benchmark
-  and an output validator in `script_utils/gpu_time/`.
+| Batch size | CPU | DirectML |
+|---|---|---|
+| 1 | 244 s | 477 s |
+| 8 | 189 s | 134 s |
 
-### DirectML bugs worth knowing about
+DirectML was slower at batch size 1 and faster at batch size 8. Use batches of
+8 as a starting point on a 16 GB RX 6800; larger structures may need smaller
+batches. These are generation timings, not install, download, or evaluation times.
+More measurements and implementation details are in the [AMD/CPU guide](docs/AMD_GPU_AND_CPU.md).
 
-If you're porting another model to DirectML, these are worth knowing. They
-were found by running this model, not taken from documentation:
+## Changes from upstream
 
-- **`float_tensor * bool_mask` returns a bool tensor**, so the values are lost.
-  This is the standard masking idiom, and it destroyed the coordinates at the
-  first mask without any error.
-- **Writing through a sliced view is silently dropped.** For example,
-  `t[:, :, 1, :] = x` leaves `t` unchanged.
-- **`torch.cdist` returns the wrong shape**, and `torch.eye` and `torch.unique`
-  (on int16) return empty tensors. None of these raises an error.
-- **bfloat16, `isnan` on anything but float32, some `einsum` patterns,
-  `cross`, `one_hot`, `scatter_`, high-rank `layer_norm` and the `linalg`
-  decompositions** crash the whole process from native code, so Python can't
-  catch them.
+- [Device selection and DirectML fixes](src/proteinfoundation/utils/device_utils.py),
+  with model, metric, and reward call sites adapted for non-CUDA devices.
+- [DirectML support for Lightning](src/proteinfoundation/utils/lightning_backends.py).
+- [Pure PyTorch scatter operations](src/proteinfoundation/utils/scatter_utils.py)
+  for installs without `torch_scatter`.
+- Backend options in the [installer](env/build_uv_env.sh) and
+  [smoke test](env/smoke_test.py), plus LF line endings for scripts.
 
-All of them are handled automatically when DirectML is selected. The full
-list, with workarounds and the reasoning behind each, is in
-[docs/AMD_GPU_AND_CPU.md](docs/AMD_GPU_AND_CPU.md).
+The DirectML fixes handle operations that crashed or returned incorrect values
+in the tested environment, including float/bool multiplication, writes through
+sliced views, `cdist`, and several linear algebra operations. The
+[AMD/CPU guide](docs/AMD_GPU_AND_CPU.md#directml-workarounds) lists the workarounds.
 
-## Tests
+Backend tests are in [tests/test_device_backends.py](tests/test_device_backends.py).
+With pytest installed in the active environment:
 
 ```bash
-COMPLEXA_DEVICE=cpu      pytest tests/test_device_backends.py
+COMPLEXA_DEVICE=cpu pytest tests/test_device_backends.py
 COMPLEXA_DEVICE=directml pytest tests/test_device_backends.py
 ```
 
-## Limitations
-
-- AlphaFold2 (JAX), Amber relaxation and tmol have no AMD GPU path. They run
-  on the CPU here, so full evaluation pipelines are slower than on NVIDIA.
-- Training hasn't been validated off CUDA. This fork targets inference.
-- DirectML can't run bfloat16, so it runs in fp32.
+Training on non-CUDA devices hasn't been validated. The DirectML setup runs
+in fp32. AF2 uses CPU JAX in the non-CUDA install, and full evaluation can be
+much slower than generation. Generation results here don't validate every
+optional reward or evaluation backend.
 
 ## Documentation
 
-| | |
+| Guide | Contents |
 |---|---|
-| [AMD GPU and CPU guide](docs/AMD_GPU_AND_CPU.md) | Setup, measurements, every DirectML caveat |
-| [Upstream README](docs/UPSTREAM_README.md) | Full upstream install, configuration, data and CLI reference |
-| [Inference](docs/INFERENCE.md) · [Configuration](docs/CONFIGURATION_GUIDE.md) · [Evaluation](docs/EVALUATION_METRICS.md) · [Training](docs/TRAINING.md) | Upstream guides; they apply unchanged |
+| [AMD GPU and CPU](docs/AMD_GPU_AND_CPU.md) | Backend setup, measurements, and DirectML workarounds |
+| [Upstream README](docs/UPSTREAM_README.md) | NVIDIA's method, models, data, and citations |
+| [Inference](docs/INFERENCE.md) | Pipelines, custom targets, and individual stages |
+| [Configuration](docs/CONFIGURATION_GUIDE.md) | YAML settings and command-line overrides |
+| [Evaluation](docs/EVALUATION_METRICS.md) | Refolding, metrics, and success criteria |
+| [Training](docs/TRAINING.md) | Upstream training setup |
+| [Agent skills](docs/AGENT_SKILLS.md) | Project workflow references and helpers |
 
-## License and credit
+## Credit and licenses
 
-All the modeling work is by NVIDIA and the Proteina-Complexa authors. Please
-cite their papers (see the
-[upstream README](docs/UPSTREAM_README.md#citation)) if you use this.
+Proteina-Complexa and the released models are NVIDIA's work. Cite the
+[original papers](docs/UPSTREAM_README.md#citation) when using the method.
+This fork isn't affiliated with NVIDIA.
 
-The code is Apache-2.0, as it is upstream (see [LICENSE](LICENSE)). The
-changes in this fork are under the same license, and the files that differ
-from upstream are listed above. The model weights aren't part of this repo
-and stay under NVIDIA's
-[Open Model License](licenses/license_weights.txt). Third-party licenses are
-in [licenses/](licenses/).
-
-This fork isn't affiliated with or endorsed by NVIDIA.
+Code is covered by [Apache-2.0](licenses/license_code.txt). Model weights are
+downloaded separately under the [NVIDIA Open Model License](licenses/license_weights.txt).
+See [LICENSE](LICENSE) and [licenses/](licenses/) for the component, dataset,
+and third-party license notices.
