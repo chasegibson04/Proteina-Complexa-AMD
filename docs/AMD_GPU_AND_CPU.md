@@ -21,6 +21,31 @@ you commit to a long design run.
 
 Selection order is `cuda/rocm -> directml -> mps -> cpu`.
 
+## Installing
+
+The upstream installer takes a `--backend` flag. It installs the right PyTorch
+build and skips the CUDA-only `torch-scatter` wheel where it is not needed:
+
+```bash
+./env/build_uv_env.sh --minimal --backend directml   # AMD/Intel GPU, Windows + WSL2
+./env/build_uv_env.sh --minimal --backend cpu        # no GPU
+./env/build_uv_env.sh --minimal --backend rocm       # AMD GPU on native Linux
+source .venv/bin/activate
+python env/smoke_test.py --minimal --backend directml
+```
+
+Drop `--minimal` to also get the AlphaFold2/JAX stack, tmol and RF3. On
+non-CUDA backends JAX is installed as the CPU build, because there is no JAX
+for DirectML and no ROCm JAX for most consumer cards.
+
+For DirectML, run this inside WSL2 (Ubuntu 22.04 or 24.04) with a current AMD
+or Intel Windows driver. Nothing has to be installed in WSL for the GPU itself:
+`/dev/dxg` is provided by Windows. `torch-directml` only exists for
+`torch==2.4.1`, so that backend is pinned there.
+
+The ROCm path uses PyTorch's `rocm6.3` wheels and the same code path as CUDA.
+It has not been run on ROCm hardware by this fork, so treat it as best-effort.
+
 ## Validation
 
 Shipped `39_7V11_LIGAND` target, shipped 400 sampling steps, single-pass
@@ -212,16 +237,30 @@ into plausible nonsense wherever pairwise distances feed the pair
 representation. `_install_directml_compat()` replaces it with an equivalent
 built from ops that are correct on this backend.
 
-### Three operations are broken outright
+### Operations that crash or return the wrong thing
 
-| Operation | Behaviour | Workaround |
+Each of these is patched in place when the DirectML backend is selected, so
+third-party code that calls `torch` directly (RF3, LigandMPNN, the vendored
+openfold) is covered as well as this repo. Every patch has a test comparing it
+with the CPU result.
+
+| Operation | What DirectML does | What the patch does |
 |---|---|---|
-| `torch.eye(n, device=...)` | Returns an **empty** tensor; the next operation on it dies with `std::system_error` | `device_utils.eye()` builds on the CPU and copies across |
-| `torch.nn.functional.one_hot` | Fails on device | `device_utils.one_hot()` compares against `arange` |
-| `Tensor.scatter_add_` | Aborts the process for every shape tested | `scatter_utils` aggregates with `index_add_` instead |
+| `torch.eye(n, device=...)` | Returns an **empty** tensor; the next op dies with `std::system_error` | Builds on the CPU and copies across |
+| `F.one_hot` | Segfaults | Compares against `arange` on the device |
+| `Tensor.scatter_add_` | Aborts for every shape tested | Not patched globally; this repo calls `scatter_utils`, which uses `index_add_` |
+| `Tensor.scatter_` | Segfaults | Masked `where` on the device; CPU for unusual shapes |
+| `torch.cross` | Segfaults | Written out as three multiply-subtracts |
+| `F.layer_norm` | Segfaults on rank >= 5, or when normalising over more than one dim | Folds leading dims, or computes mean/var directly |
+| `torch.isnan` | Aborts for every dtype except float32 | Integers return all-False, other floats go via the CPU |
+| `torch.einsum` | Aborts on some patterns (e.g. `bsli,bsmj->blmij`) | Rewritten as a `bmm`; CPU if it cannot be |
+| `torch.unique` | Returns an **empty** tensor for int16 | Runs on the CPU |
+| `torch.linalg.svd`, `det`, `inv`, `eigh`, `solve`, ... | Segfault or `E_INVALIDARG` | Run on the CPU (the matrices are 3x3) |
+| `.to(torch.bfloat16)` | Aborts | Served as float32 |
+| `torch.load(map_location=dml)` | `TypeError` inside torch's deserialiser | `torch_directml.device()` accepts a `torch.device` |
 
-The `torch.eye` defect is the nastiest of the three: it is silent at the point
-of creation, and it sat directly in the Kabsch alignment path
+The `torch.eye` and `unique` defects are the nastiest: both are silent at the
+point of failure, and `eye` sat directly in the Kabsch alignment path
 (`utils/align_utils.py`), which runs on every generated structure.
 
 ### Mixed-dtype `torch.where` segfaults
@@ -239,14 +278,6 @@ which kills sampling in the flow matcher. `device_utils.inference_context()`
 returns `torch.inference_mode()` on backends that support it and
 `torch.no_grad()` on DirectML.
 
-### linalg routines fall back to the CPU
-
-`torch.linalg.inv`, `eigh` and `solve` fail on DirectML with
-`Unknown error -2147024809` (`E_INVALIDARG`). Call them through
-`device_utils.cpu_fallback()`, which runs them on the CPU and returns the result
-to the original device. `svd`, `det` and `cross` all work natively, so Kabsch
-alignment itself stays on the GPU.
-
 ### Autocast
 
 `torch.autocast(device_type="privateuseone")` fails on `aten::normal_`. Use
@@ -255,16 +286,15 @@ returns bf16 on a backend that cannot survive it.
 
 ### Operation coverage
 
-Of 47 operations exercised from this model's hot path, 43 run natively on
-DirectML: `matmul`, `bmm`, `einsum`, `scaled_dot_product_attention` (including
-with an additive attention bias), `softmax`, `layer_norm`, `gelu`, `silu`,
-`embedding`, `gather`, `index_select`, `cdist`, `svd`, `det`, `cross`, `topk`,
-`sort`, `cumsum`, `triu`, fp16 matmul, float64, and backward passes.
+Most of the model's hot path runs natively: `matmul`, `bmm`,
+`scaled_dot_product_attention` (including with an additive bias), `softmax`,
+`gelu`, `silu`, `embedding`, `gather`, `index_select`, `topk`, `sort`,
+`cumsum`, `triu`, fp16 matmul, float64 and backward passes.
 
-Unsupported operations print a warning and fall back to the CPU automatically
-rather than failing, so coverage gaps cost performance, not correctness. The
-exceptions are the three hard aborts listed above, which is why they are
-intercepted rather than left to fall back.
+Operations DirectML does not implement print a warning and fall back to the
+CPU on their own, so a gap costs speed, not correctness. The ones in the table
+above are different: they crash the process or return a wrong answer instead
+of falling back, which is why they are intercepted.
 
 ## CPU-only operation
 
@@ -279,7 +309,11 @@ Some pipeline stages are CPU-bound regardless of backend:
 - **Amber relaxation** (`metric_utils.relax_protein`) only has a CUDA platform in
   OpenFold's OpenMM wrapper, so non-CUDA backends relax on the CPU.
 - **tmol** force-field rewards ship CUDA kernels.
-- **RoseTTAFold3** (`rc-foundry`) is NVIDIA-only.
+- **RoseTTAFold3** (`rc-foundry`) runs on the CPU. Its startup logs an error
+  about `libcuda.so.1` from `cuequivariance` and another about the missing GPU;
+  both are harmless fallbacks. Some rc-foundry releases were written against
+  atomworks 2.x; if it fails on import with an atomworks error, install
+  `"atomworks<3"` in that environment.
 
 ## Dependency notes
 

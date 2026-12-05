@@ -12,6 +12,7 @@ set -e
 # Options:
 #   --clean         Remove existing .venv and UV cache before building (fresh start)
 #   --minimal       Skip optional backends (JAX, ColabFold, tmol, Foundry, Modin/Ray)
+#   --backend NAME  PyTorch build: cuda (default), rocm, directml or cpu
 #   --python VER    Python version: 3.12 (default: 3.12)
 #   --name NAME     Custom prompt name shown when venv is activated (default: complexa)
 #   --root PATH     Specify installation root directory (where .venv will be created)
@@ -20,6 +21,8 @@ set -e
 # Examples:
 #   ./build_uv_env.sh                      # Full install (Python 3.12)
 #   ./build_uv_env.sh --minimal            # Base dependencies only
+#   ./build_uv_env.sh --backend directml   # AMD/Intel GPU on Windows via WSL2
+#   ./build_uv_env.sh --backend cpu        # No GPU
 #   ./build_uv_env.sh --python 3.12        # Full install with Python 3.12
 #   ./build_uv_env.sh --name myenv         # Custom prompt: (myenv)
 #   ./build_uv_env.sh --root /path/to/dir  # Create .venv in custom directory
@@ -32,6 +35,7 @@ FULL_INSTALL=true
 CLEAN=false
 PYTHON_VERSION="3.12"
 VENV_NAME="complexa"
+BACKEND="cuda"
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -42,6 +46,14 @@ while [[ $# -gt 0 ]]; do
         --minimal)
             FULL_INSTALL=false
             shift
+            ;;
+        --backend)
+            BACKEND="${2:?Missing value for $1}"
+            case "$BACKEND" in
+                cuda|rocm|directml|cpu) ;;
+                *) echo "Error: --backend must be one of cuda, rocm, directml, cpu"; exit 1 ;;
+            esac
+            shift 2
             ;;
         --python)
             PYTHON_VERSION="${2:?Missing value for $1}"
@@ -65,6 +77,7 @@ while [[ $# -gt 0 ]]; do
             echo "Options:"
             echo "  --clean         Remove existing .venv and UV cache before building"
             echo "  --minimal       Skip optional backends (JAX, ColabFold, tmol, Foundry, Modin/Ray)"
+            echo "  --backend NAME  PyTorch build: cuda (default), rocm, directml, cpu"
             echo "  --python VER    Python version: 3.12 (default: 3.12)"
             echo "  --name NAME     Custom prompt name (default: complexa)"
             echo "  --root PATH     Specify where to create .venv (default: project dir)"
@@ -73,6 +86,7 @@ while [[ $# -gt 0 ]]; do
             echo "Examples:"
             echo "  ./build_uv_env.sh                # Full install (Python 3.12)"
             echo "  ./build_uv_env.sh --minimal      # Base dependencies only"
+            echo "  ./build_uv_env.sh --backend cpu  # No GPU"
             echo "  ./build_uv_env.sh --python 3.12  # Full install with Python 3.12"
             exit 0
             ;;
@@ -121,7 +135,26 @@ echo "Install directory: $VENV_DIR"
 echo "Python version: $PYTHON_VERSION"
 echo "Prompt name: $VENV_NAME"
 echo "Full install: $FULL_INSTALL"
+echo "Backend: $BACKEND"
 echo ""
+
+# ------------------------------------------------------------------------------
+# Backend-specific PyTorch build
+# ------------------------------------------------------------------------------
+# torch-directml is built against torch 2.4.1 and nothing newer, so that
+# backend pins it. The other non-CUDA backends keep upstream's 2.7.0. Only the
+# CUDA build gets the compiled torch-scatter wheel; everywhere else
+# proteinfoundation.utils.scatter_utils is used instead.
+case "$BACKEND" in
+    cuda)     TORCH_SPEC="torch==2.7.0+cu126";  TORCH_INDEX="https://download.pytorch.org/whl/cu126" ;;
+    rocm)     TORCH_SPEC="torch==2.7.0+rocm6.3"; TORCH_INDEX="https://download.pytorch.org/whl/rocm6.3" ;;
+    directml) TORCH_SPEC="torch==2.4.1+cpu";   TORCH_INDEX="https://download.pytorch.org/whl/cpu" ;;
+    cpu)      TORCH_SPEC="torch==2.7.0+cpu";   TORCH_INDEX="https://download.pytorch.org/whl/cpu" ;;
+esac
+
+# The shared constraints pin the CUDA torch; swap in this backend's build.
+CONSTRAINTS="$VENV_DIR/.complexa-constraints.txt"
+sed "s|^torch==.*|$TORCH_SPEC|" "$PROJECT_DIR/env/constraints.txt" > "$CONSTRAINTS"
 
 # ------------------------------------------------------------------------------
 # 1. Check/Install UV
@@ -146,22 +179,29 @@ echo "      Python: $(which python)"
 # ------------------------------------------------------------------------------
 # 3. Install PyTorch with CUDA 12.6
 # ------------------------------------------------------------------------------
-echo "[3/7] Installing PyTorch 2.7.0 with CUDA 12.6..."
-uv pip install --constraint "$PROJECT_DIR/env/constraints.txt" torch==2.7.0+cu126 \
-    --index-url https://download.pytorch.org/whl/cu126
+echo "[3/7] Installing PyTorch ($TORCH_SPEC)..."
+uv pip install --constraint "$CONSTRAINTS" "$TORCH_SPEC" --index-url "$TORCH_INDEX"
+if [ "$BACKEND" = directml ]; then
+    uv pip install --constraint "$CONSTRAINTS" torch-directml
+fi
 
 # ------------------------------------------------------------------------------
 # 4. Resolve base dependencies together (including Atomworks)
 # ------------------------------------------------------------------------------
 echo "[4/7] Installing base dependencies from pyproject.toml..."
-uv pip install --constraint "$PROJECT_DIR/env/constraints.txt" --index-strategy unsafe-best-match -e "$PROJECT_DIR"
+uv pip install --constraint "$CONSTRAINTS" --index-strategy unsafe-best-match \
+    --extra-index-url "$TORCH_INDEX" -e "$PROJECT_DIR"
 
 # ------------------------------------------------------------------------------
 # 5. Install the only required PyTorch Geometric extension
 # ------------------------------------------------------------------------------
-echo "[5/7] Installing torch-scatter from a matching CUDA wheel..."
-uv pip install --constraint "$PROJECT_DIR/env/constraints.txt" torch_scatter --only-binary=:all: \
-    -f https://data.pyg.org/whl/torch-2.7.0+cu126.html
+if [ "$BACKEND" = cuda ]; then
+    echo "[5/7] Installing torch-scatter from a matching CUDA wheel..."
+    uv pip install --constraint "$CONSTRAINTS" torch_scatter --only-binary=:all: \
+        -f https://data.pyg.org/whl/torch-2.7.0+cu126.html
+else
+    echo "[5/7] Skipping torch-scatter (the pure-PyTorch fallback is used on $BACKEND)"
+fi
 
 # ------------------------------------------------------------------------------
 # 6. Install optional/full dependencies
@@ -171,18 +211,25 @@ if [ "$FULL_INSTALL" = true ]; then
 
     # Resolve JAX and its ecosystem together: sequential downgrades leave newer
     # chex/optax/ml-dtypes installed against an incompatible JAX or NumPy.
-    uv pip install --constraint "$PROJECT_DIR/env/constraints.txt" \
+    if [ "$BACKEND" = cuda ]; then
+        JAX_PKGS=("jax[cuda12]==0.4.29" "jaxlib==0.4.29+cuda12.cudnn91")
+    else
+        # No ROCm or DirectML JAX build covers these cards; AF2 runs on the CPU.
+        JAX_PKGS=("jax==0.4.29" "jaxlib==0.4.29")
+    fi
+    uv pip install --constraint "$CONSTRAINTS" \
+        --extra-index-url "$TORCH_INDEX" --index-strategy unsafe-best-match \
         -e "$PROJECT_DIR[data-prep]" \
         colabdesign==1.1.1 alphafold-colabfold==2.3.7 \
-        "jax[cuda12]==0.4.29" jaxlib==0.4.29+cuda12.cudnn91 flax==0.9.0 \
+        "${JAX_PKGS[@]}" flax==0.9.0 \
         "rc-foundry[all]" \
         -f https://storage.googleapis.com/jax-releases/jax_cuda_releases.html
 
     echo "      -> Installing local colabdesign (community_models/colabdesign)..."
-    uv pip install --constraint "$PROJECT_DIR/env/constraints.txt" -e "$PROJECT_DIR/community_models/colabdesign"
+    uv pip install --constraint "$CONSTRAINTS" -e "$PROJECT_DIR/community_models/colabdesign"
 
     echo "      -> Tmol..."
-    uv pip install --constraint "$PROJECT_DIR/env/constraints.txt" "git+https://github.com/uw-ipd/tmol.git@d8a6f7f9649d36e74440bca25246ee7c467ce490" || echo "Warning: tmol install failed"
+    uv pip install --constraint "$CONSTRAINTS" "git+https://github.com/uw-ipd/tmol.git@d8a6f7f9649d36e74440bca25246ee7c467ce490" || echo "Warning: tmol install failed"
 else
     echo "[6/7] Skipping optional dependencies (omit --minimal to install)"
 fi
@@ -197,7 +244,7 @@ echo "[7/7] Checking resolved dependencies before Graphein..."
 uv pip check
 
 echo "      -> Graphein (without dependencies, as in the original installer)..."
-uv pip install --constraint "$PROJECT_DIR/env/constraints.txt" graphein==1.7.7 --no-deps
+uv pip install --constraint "$CONSTRAINTS" graphein==1.7.7 --no-deps
 # Verify the Graphein functionality actually used by the project.
 python -c 'from graphein.protein.resi_atoms import ATOM_NUMBERING; from graphein.utils.dependencies import is_tool'
 
@@ -213,7 +260,7 @@ echo "To activate the environment:"
 echo "  source $VENV_DIR/.venv/bin/activate"
 echo ""
 echo "To verify installation:"
-echo "  python -c \"import torch; print(f'PyTorch: {torch.__version__}, CUDA: {torch.cuda.is_available()}')\""
+echo "  python env/smoke_test.py --backend $BACKEND"
 echo ""
 echo "Note: Foldseek and MMseqs2 are not included in the public build."
 echo "Install them separately if needed:"

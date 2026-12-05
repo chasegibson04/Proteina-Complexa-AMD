@@ -49,8 +49,15 @@ applied globally instead of at the call sites.
 * **bfloat16 aborts the process** in native code, so it cannot be caught in
   Python.  :func:`autocast_dtype` and :func:`resolve_precision` never hand bf16
   to DirectML.
-* **``linalg.inv``/``eigh``/``solve`` fail.**  Route them through
-  :func:`cpu_fallback`.
+* **``torch.linalg`` decompositions fail or segfault** (``svd``, ``det``,
+  ``inv``, ``eigh``, ``solve`` and friends).  They are patched to run on the
+  CPU and return to the device; the matrices involved are tiny.
+* **More native crashes, all patched in place** so third-party code (RF3,
+  LigandMPNN) is covered too: ``isnan`` on anything but float32, ``einsum``
+  patterns it cannot map, ``unique`` on narrow integers (silently empty),
+  ``cross``, ``scatter_``, ``layer_norm`` on rank >= 5 or over several dims,
+  ``cdist`` (wrong shape), in-place writes through sliced views (silently
+  dropped), and ``torch.load(map_location=dml)``.
 * **There is no ``torch.cuda`` module**, so cache and synchronise helpers are
   guarded.
 """

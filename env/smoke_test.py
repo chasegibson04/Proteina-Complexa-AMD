@@ -1,4 +1,4 @@
-"""Run after installation: python env/smoke_test.py [--minimal | --af2] [--cuda].
+"""Run after installation: python env/smoke_test.py [--minimal | --af2] [--cuda | --backend NAME].
 
 Exercises imports and compiled operators without downloading model weights.
 """
@@ -6,6 +6,7 @@ Exercises imports and compiled operators without downloading model weights.
 import argparse
 import importlib
 import importlib.metadata
+import os
 import tempfile
 from pathlib import Path
 
@@ -16,13 +17,29 @@ def main():
     mode.add_argument("--minimal", action="store_true", help="Check optional packages are absent")
     mode.add_argument("--af2", action="store_true", help="Also check AF2 imports and JAX computation")
     parser.add_argument("--cuda", action="store_true", help="Require and exercise a CUDA GPU")
+    parser.add_argument(
+        "--backend",
+        choices=("cuda", "rocm", "directml", "cpu"),
+        help="The --backend the environment was built with; exercises that device",
+    )
     args = parser.parse_args()
+    if args.cuda:
+        args.backend = "cuda"
+    # Torch build each backend's installer pins (see env/build_uv_env.sh).
+    expected_torch = {
+        None: "2.7.0+cu126",
+        "cuda": "2.7.0+cu126",
+        "rocm": "2.7.0+rocm6.3",
+        "directml": "2.4.1+cpu",
+        "cpu": "2.7.0+cpu",
+    }[args.backend]
 
     if args.minimal:
         for package in (
             "bioservices",
             "torchaudio",
-            "torchvision",
+            # torch-directml itself requires torchvision.
+            *(() if args.backend == "directml" else ("torchvision",)),
             "torch-geometric",
             "torch-sparse",
             "torch-cluster",
@@ -46,12 +63,26 @@ def main():
     assert importlib.metadata.version("graphein") == "1.7.7"
 
     import torch
-    from torch_scatter import scatter_mean
 
-    assert torch.__version__ == "2.7.0+cu126", torch.__version__
-    if args.cuda:
-        assert torch.cuda.is_available(), "CUDA is unavailable"
-    device = "cuda" if args.cuda else "cpu"
+    if args.backend in (None, "cuda"):
+        from torch_scatter import scatter_mean
+    else:
+        # Non-CUDA builds use the pure-PyTorch replacement instead of the wheel.
+        from proteinfoundation.utils.scatter_utils import scatter_mean
+
+    assert torch.__version__ == expected_torch, torch.__version__
+    if args.backend in ("cuda", "rocm"):
+        assert torch.cuda.is_available(), f"{args.backend} GPU is unavailable"
+    if args.backend in (None, "cpu"):
+        device = torch.device("cpu")
+    elif args.backend in ("cuda", "rocm"):
+        device = torch.device("cuda")
+    else:
+        os.environ.setdefault("COMPLEXA_DEVICE", args.backend)
+        from proteinfoundation.utils.device_utils import get_device
+
+        device = get_device()
+        assert device.type == "privateuseone", f"DirectML device unavailable, got {device}"
     values = torch.tensor([1.0, 3.0, 6.0], device=device, requires_grad=True)
     indices = torch.tensor([0, 0, 1], device=device)
     result = scatter_mean(values, indices)
