@@ -78,14 +78,16 @@ Windows GPU driver. You don't need any GPU packages inside WSL, because Windows
 provides the device. `torch-directml` only exists for PyTorch 2.4.1, so the
 DirectML environment is pinned to that version.
 
-## Get the weights
+## Set up and get the weights
 
 The model weights are NVIDIA's, released under the
 [NVIDIA Open Model License](licenses/license_weights.txt). This repo doesn't
 include or redistribute them. Download them from NVIDIA with the upstream tool:
 
 ```bash
-complexa init
+complexa init          # writes .env; edit it if your paths differ
+complexa init uv       # writes env.sh from .env
+source env.sh          # needed in every new shell before complexa commands
 complexa download --all
 ```
 
@@ -95,15 +97,20 @@ autoencoder through `/mnt/c` ran at 8 MB/s. From ext4 it ran at 514 MB/s.
 
 ## Run it
 
-The commands are the same as upstream. The backend is picked automatically:
+The commands are the same as upstream, and the backend is picked
+automatically. With a `--minimal` install, run the generation step on its own:
 
 ```bash
-complexa design configs/search_ligand_binder_local_pipeline.yaml \
+complexa generate configs/search_ligand_binder_local_pipeline.yaml \
     ++run_name=ligand_test \
     ++generation.task_name=39_7V11_LIGAND \
-    ++generation.dataloader.batch_size=8 \
-    ++generation.search.max_batch_size=8
+    ++generation.search.algorithm=single-pass \
+    ++generation.dataloader.batch_size=8
 ```
+
+`complexa design` runs generation, evaluation and analysis in one go.
+Evaluation refolds the designs with ESMFold, AlphaFold2 or RF3, so it needs
+the full install and those models' weights.
 
 To force a backend, set `COMPLEXA_DEVICE`:
 
