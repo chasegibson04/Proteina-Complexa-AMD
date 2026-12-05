@@ -105,8 +105,13 @@ complexa generate configs/search_ligand_binder_local_pipeline.yaml \
     ++run_name=ligand_test \
     ++generation.task_name=39_7V11_LIGAND \
     ++generation.search.algorithm=single-pass \
+    ++generation.reward_model=null \
     ++generation.dataloader.batch_size=8
 ```
+
+`reward_model=null` turns off the RF3 reward, which the minimal install
+doesn't include. The search algorithms other than `single-pass` need a
+reward, so use those with the full install.
 
 `complexa design` runs generation, evaluation and analysis in one go.
 Evaluation refolds the designs with ESMFold, AlphaFold2 or RF3, so it needs
